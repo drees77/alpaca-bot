@@ -56,6 +56,20 @@ def notify(uid, text, buttons=None):
         print(f"notify: user {uid}: {e}")
 
 
+def confirm(ctx, text):
+    """Every change sends its own confirmation message (stays in the chat as a record)."""
+    ctx.reply("✅ " + text)
+
+
+def risk_amount_text(uid, pct):
+    ua = trading.user_client(uid, mode_of(uid))
+    try:
+        equity = float(ua.account().equity) if ua else 0
+    except Exception:
+        equity = 0
+    return f" (≈ {both(equity * pct / 100)} لكل صفقة)" if equity else ""
+
+
 # ---------- buttons ----------
 
 BTN_AI = "🤖 تحليل AI"
@@ -67,7 +81,7 @@ BTN_TRADES = "📂 صفقاتي"
 BTN_AUTO = "⚡ التداول التلقائي"
 BTN_MODE = "🔁 Paper / Live"
 BTN_ACCOUNT = "👤 حسابي"
-BTN_SETTINGS = "⚙️ الإعدادات"
+BTN_SETTINGS = "⚙️ الإعدادات / تبديل"
 BTN_LINK = "🔗 ربط حسابي"
 KEYBOARD = [
     [BTN_AI, BTN_BEST],
@@ -201,8 +215,19 @@ def _link_step(ctx, state):
         ctx.reply("ما قدرت أتحقق من المفاتيح الحين (مشكلة اتصال مع Alpaca). جرب بعد شوي.",
                   buttons=[[("🔁 جرب مرة ثانية", f"link:{mode}")]])
         return
+    user = storage.get_user(ctx.user_id) or {}
+    old_number = user.get("paper_account" if mode == "paper" else "live_account")
+    had_keys = storage.has_keys(ctx.user_id, mode)
+    detached = 0
+    if old_number and old_number != acct.account_number:
+        detached = storage.detach_trades(ctx.user_id, mode)
     storage.save_keys(ctx.user_id, state["key"], text, mode)
+    storage.set_account_number(ctx.user_id, mode, acct.account_number)
     print(f"link: user {ctx.user_id} linked Alpaca {mode} account")
+    if had_keys and old_number and old_number != acct.account_number:
+        confirm(ctx, f"تم تبديل حساب {mode_name(mode)} من {old_number} إلى {acct.account_number}"
+                + (f"\n{detached} صفقة من الحساب القديم انحفظت في السجل وما عاد البوت يديرها "
+                   "(وقف الخسارة حقها باقي عند Alpaca في الحساب القديم)." if detached else ""))
     switch = []
     if mode_of(ctx.user_id) != mode:
         switch = [[(f"🔁 انتقل لـ {mode_name(mode)}", f"mode:{mode}")]]
@@ -247,15 +272,13 @@ def _edit_step(ctx, state):
         shown = f"{value:g} سهم" if field == "qty" else both(value)
         ctx.reply(f"✅ تم تعديل {EDIT_FIELDS[field].split(' (')[0]}: {shown}",
                   buttons=[[("↩️ رجوع للصفقة", f"trd:{state['trade_id']}")]])
-        return
-    lo, hi = SETTING_LIMITS[field]
+        return  # noqa
+    lo, hi = SETTING_LIMITS[field]  # noqa
     if not lo <= value <= hi:
         ctx.reply(f"القيمة لازم تكون بين {lo:g} و {hi:g}. أرسل رقم ثاني أو /cancel")
         return
     pending.pop(ctx.user_id, None)
-    storage.set_setting(ctx.user_id, field, int(value) if field == "max_open" else value)
-    ctx.reply("✅ تم الحفظ.")
-    show_settings(ctx, new=True)
+    apply_setting(ctx, field, int(value) if field == "max_open" else value)
 
 
 def intercept(ctx):
@@ -416,9 +439,20 @@ def cb_mode(ctx, arg):
         ctx.show("💰 Live يعني فلوس حقيقية: كل الأوامر والصفقات تتنفذ في حسابك الحقيقي." + warn + "\n\nمتأكد؟",
                  [[("✅ نعم، انتقل لـ Live", "mode:live!"), ("↩️ لا", "modemenu")]])
         return None
+    before = mode_of(ctx.user_id)
+    if before == target:
+        ctx.show(f"أنت أصلاً على {mode_name(target)}.", [[("⚙️ الإعدادات / تبديل", "settings")]])
+        return None
     storage.set_setting(ctx.user_id, "mode", target)
-    print(f"mode: user {ctx.user_id} -> {target}")
-    ctx.show(f"✅ صرت على {mode_name(target)}.", [[("🔁 تغيير الوضع", "modemenu")]])
+    print(f"mode: user {ctx.user_id} {before} -> {target}")
+    ctx.show(f"الوضع الحالي: {mode_name(target)}", [[("⚙️ الإعدادات / تبديل", "settings")]])
+    ua = trading.user_client(ctx.user_id, target)
+    extra = ""
+    try:
+        extra = f"\nقيمة الحساب: {both(ua.account().equity)}" if ua else ""
+    except Exception:
+        pass
+    confirm(ctx, f"تم التبديل من {mode_name(before)} إلى {mode_name(target)}{extra}")
     return None
 
 
@@ -781,8 +815,8 @@ def cb_trade(ctx, arg):
     tid = trade["id"]
     ctx.show(trade_text(trade, price), [
         nav,
-        [("✏️ الوقف", f"ed:{tid}:stop"), ("✏️ الكمية", f"ed:{tid}:qty")],
-        [("✏️ الهدف 1", f"ed:{tid}:target1"), ("✏️ الهدف 2", f"ed:{tid}:target2")],
+        [("🛑 الوقف", f"adj:{tid}:stop"), ("🔢 الكمية", f"adj:{tid}:qty")],
+        [("🎯 الهدف 1", f"adj:{tid}:target1"), ("🏁 الهدف 2", f"adj:{tid}:target2")],
         [("❌ اقفل الصفقة", f"cls:{tid}"), ("📂 كل الصفقات", "trades")],
     ])
     return None
@@ -797,6 +831,77 @@ def cb_edit(ctx, arg):
     current = f"{float(trade['qty']):g} سهم" if field == "qty" else both(trade[field])
     return (f"✏️ {trade['symbol']} #{trade['id']}: {EDIT_FIELDS[field]}\n"
             f"الحالي: {current}\nأرسل الرقم الجديد، أو /cancel للإلغاء.")
+
+
+ADJ_STEPS = {
+    "stop": ["-2", "-1", "-0.5", "+0.5", "+1", "be"],
+    "target1": ["-2", "-1", "-0.5", "+0.5", "+1", "+2"],
+    "target2": ["-2", "-1", "+1", "+2", "+3", "+5"],
+    "qty": ["-1", "-25p", "-50p"],
+}
+FIELD_NAMES = {"stop": "وقف الخسارة", "target1": "الهدف الأول", "target2": "الهدف الثاني", "qty": "الكمية"}
+
+
+def _step_label(field, step):
+    if step == "be":
+        return "= سعر الدخول"
+    if field == "qty":
+        return {"-1": "-1 سهم", "-25p": "-25%", "-50p": "-50%"}[step]
+    return f"{step}%"
+
+
+def adj_menu(ctx, trade, field):
+    tid = trade["id"]
+    cur = f"{float(trade['qty']):g} سهم" if field == "qty" else both(trade[field])
+    steps = ADJ_STEPS[field]
+    rows = [[(_step_label(field, st), f"adjv:{tid}:{field}:{st}") for st in steps[i:i + 3]]
+            for i in range(0, len(steps), 3)]
+    rows.append([("↩️ رجوع للصفقة", f"trd:{tid}")])
+    note = "\n(تقليل الكمية يبيع الفرق بسعر السوق)" if field == "qty" else "\n(النسبة من القيمة الحالية)"
+    ctx.show(f"{trade['symbol']} #{tid} - {FIELD_NAMES[field]}\nالحالي: {cur}{note}\nاختر التعديل:", rows)
+
+
+def cb_adj(ctx, arg):
+    tid, _, field = arg.partition(":")
+    trade = storage.get_trade(int(tid), ctx.user_id) if tid.isdigit() else None
+    if not trade or trade["status"] != "open" or field not in ADJ_STEPS:
+        ctx.show("هذي الصفقة مقفلة أو مو موجودة.", [[("📂 صفقاتي", "trades")]])
+        return None
+    adj_menu(ctx, trade, field)
+    return None
+
+
+def cb_adj_value(ctx, arg):
+    parts = arg.split(":")
+    if len(parts) != 3 or not parts[0].isdigit() or parts[1] not in ADJ_STEPS or parts[2] not in ADJ_STEPS[parts[1]]:
+        return None
+    tid, field, step = int(parts[0]), parts[1], parts[2]
+    trade = storage.get_trade(tid, ctx.user_id)
+    if not trade or trade["status"] != "open":
+        ctx.show("هذي الصفقة مقفلة أو مو موجودة.", [[("📂 صفقاتي", "trades")]])
+        return None
+    if field == "qty":
+        qty = float(trade["qty"])
+        cut = 1 if step == "-1" else max(1, int(qty * (25 if step == "-25p" else 50) / 100))
+        new = qty - cut
+        old_shown = f"{qty:g} سهم"
+    else:
+        old = float(trade[field])
+        new = float(trade["entry_price"]) if step == "be" else old * (1 + float(step) / 100)
+        new = round(new, 2)
+        old_shown = both(old)
+    try:
+        trading.edit_trade(ctx.user_id, tid, field, new, notify)
+    except (trading.TradeError, alp.AuthError) as e:
+        ctx.reply(f"❌ ما تعدل: {e}")
+        return None
+    trade = storage.get_trade(tid, ctx.user_id)
+    if trade and trade["status"] == "open":
+        adj_menu(ctx, trade, field)
+    new_shown = f"{new:g} سهم" if field == "qty" else both(new)
+    confirm(ctx, f"تم تغيير {FIELD_NAMES[field]} لـ {trade['symbol'] if trade else ''} #{tid} "
+                 f"من {old_shown} إلى {new_shown}")
+    return None
 
 
 def cb_close(ctx, arg):
@@ -855,11 +960,19 @@ def cb_auto(ctx, arg):
             ctx.show("💰 أنت على Live: البوت بيدخل ويقفل صفقات بفلوس حقيقية لحاله. متأكد؟",
                      [[("✅ نعم شغّله", "auto:on!"), ("↩️ لا", "auto:show")]])
             return None
+        was = storage.get_user(ctx.user_id)["auto_trade"]
         storage.set_setting(ctx.user_id, "auto_trade", 1)
         print(f"auto: user {ctx.user_id} ON ({mode})")
+        if not was:
+            u = storage.get_user(ctx.user_id)
+            confirm(ctx, f"تم تشغيل التداول التلقائي ({mode_name(mode)})\n"
+                         f"مبلغ كل صفقة: {both(u['trade_usd'])} | المخاطرة: {float(u['risk_pct']):g}%")
     elif arg == "off":
+        was = storage.get_user(ctx.user_id)["auto_trade"]
         storage.set_setting(ctx.user_id, "auto_trade", 0)
         print(f"auto: user {ctx.user_id} OFF")
+        if was:
+            confirm(ctx, "تم إيقاف التداول التلقائي. الصفقات المفتوحة يكمل البوت إدارتها (الوقف والأهداف).")
     elif arg == "toggle":
         return cb_auto(ctx, "off" if storage.get_user(ctx.user_id)["auto_trade"] else "on")
     ctx.show(auto_text(ctx.user_id), auto_buttons(ctx.user_id))
@@ -868,22 +981,31 @@ def cb_auto(ctx, arg):
 
 def settings_view(uid):
     u = storage.get_user(uid)
-    text = (f"⚙️ الإعدادات\n"
+    other = "live" if u["mode"] == "paper" else "paper"
+    paper_ok, live_ok = storage.has_keys(uid, "paper"), storage.has_keys(uid, "live")
+    text = (f"⚙️ الإعدادات / تبديل\n"
             f"الوضع: {mode_name(u['mode'])}\n"
+            f"التداول التلقائي: {'✅ شغال' if u['auto_trade'] else '⏸️ موقف'}\n"
+            f"الإشعارات: {'🔔 شغالة' if u['notify_on'] else '🔕 موقفة'}\n"
             f"مبلغ كل صفقة: {both(u['trade_usd'])}\n"
             f"المخاطرة لكل صفقة: {float(u['risk_pct']):g}% من المحفظة\n"
             f"أقصى صفقات مفتوحة: {int(u['max_open'])}\n"
-            f"التداول التلقائي: {'✅ شغال' if u['auto_trade'] else '⏸️ موقف'}\n"
-            f"تحليل Claude: {'✅' if ai.enabled() else '⚠️ يحتاج ANTHROPIC_API_KEY'}\n\n"
-            "عدد الأسهم = الأقل بين (المخاطرة ÷ المسافة للوقف) و (مبلغ الصفقة ÷ السعر).")
+            f"Paper 🧪: {'✅ ' + (u['paper_account'] or 'مربوط') if paper_ok else '❌ مو مربوط'}\n"
+            f"Live 💰: {'✅ ' + (u['live_account'] or 'مربوط') if live_ok else '❌ مو مربوط'}\n\n"
+            "اضغط أي زر تحت عشان تبدّل.")
     buttons = [
+        [(f"🔁 بدّل لـ {other.capitalize()}", f"mode:{other}")],
+        [(("⏸️ أوقف" if u["auto_trade"] else "▶️ شغّل") + " التداول التلقائي", "auto:toggle")],
+        [(("🔕 أوقف" if u["notify_on"] else "🔔 شغّل") + " الإشعارات", "notify:toggle")],
         [(f"💵 مبلغ الصفقة: ${float(u['trade_usd']):,.0f}", "set:trade_usd")],
         [(f"⚠️ المخاطرة: {float(u['risk_pct']):g}%", "set:risk_pct"),
          (f"📊 أقصى صفقات: {int(u['max_open'])}", "set:max_open")],
-        [(("⏸️ أوقف" if u["auto_trade"] else "▶️ شغّل") + " التداول التلقائي", "auto:toggle")],
-        [(f"🔁 الوضع: {u['mode'].capitalize()}", "modemenu"), ("🔗 ربط", "linkmenu")],
-        [("🔓 فك ربط Paper", "unlink:paper"), ("🔓 فك ربط Live", "unlink:live")],
+        [(("🔄 بدّل حساب Paper" if paper_ok else "🔗 اربط Paper"), "link:paper"),
+         (("🔄 بدّل حساب Live" if live_ok else "🔗 اربط Live"), "link:live")],
+        [("🔓 افصل Paper", "unlink:paper") if paper_ok else None,
+         ("🔓 افصل Live", "unlink:live") if live_ok else None],
     ]
+    buttons = [[b for b in row if b] for row in buttons]
     return text, buttons
 
 
@@ -925,8 +1047,36 @@ def cb_set_value(ctx, arg):
     if field not in PRESETS:
         return None
     v = float(value)
-    storage.set_setting(ctx.user_id, field, int(v) if field == "max_open" else v)
+    apply_setting(ctx, field, int(v) if field == "max_open" else v)
+    return None
+
+
+SETTING_NAMES = {"trade_usd": "مبلغ الصفقة", "risk_pct": "نسبة المخاطرة", "max_open": "أقصى صفقات مفتوحة"}
+
+
+def setting_shown(uid, field, v):
+    if field == "trade_usd":
+        return both(v)
+    if field == "risk_pct":
+        return f"{float(v):g}%{risk_amount_text(uid, float(v))}"
+    return f"{int(v)}"
+
+
+def apply_setting(ctx, field, v):
+    before = storage.get_user(ctx.user_id)[field]
+    storage.set_setting(ctx.user_id, field, v)
     show_settings(ctx)
+    if float(before) != float(v):
+        confirm(ctx, f"تم تغيير {SETTING_NAMES[field]} من {setting_shown(ctx.user_id, field, before)} "
+                     f"إلى {setting_shown(ctx.user_id, field, v)}")
+
+
+def cb_notify(ctx, arg):
+    on = 0 if storage.get_user(ctx.user_id)["notify_on"] else 1
+    storage.set_setting(ctx.user_id, "notify_on", on)
+    show_settings(ctx)
+    confirm(ctx, "تم تشغيل الإشعارات 🔔 (تنبيهات الأسعار)" if on else
+            "تم إيقاف الإشعارات 🔕 (تنبيهات الأسعار). إشعارات الدخول والإقفال للصفقات تبقى توصلك دايماً.")
     return None
 
 
@@ -937,16 +1087,34 @@ def cb_set_input(ctx, field):
     return f"✏️ أرسل {EDIT_FIELDS[field]}، أو /cancel للإلغاء."
 
 
-def cb_unlink(ctx, mode):
-    if mode not in ("paper", "live"):
-        return None
+def cb_unlink(ctx, arg):
+    mode = arg.rstrip("!")
+    if mode not in ("paper", "live") or not storage.has_keys(ctx.user_id, mode):
+        return "هذا الحساب مو مربوط."
     open_n = len(storage.open_trades(ctx.user_id, mode))
-    if open_n:
-        return f"عندك {open_n} صفقة مفتوحة في {mode_name(mode)}، اقفلها أول من 📂 صفقاتي."
+    if not arg.endswith("!"):
+        warn = (f"\n⚠️ عندك {open_n} صفقة مفتوحة: بتنحفظ في السجل، والوقف حقها يبقى عند Alpaca، "
+                "بس البوت ما عاد يبيع عند الأهداف لين تربط نفس الحساب مرة ثانية.") if open_n else ""
+        ctx.show(f"🔓 فصل حساب {mode_name(mode)}\nيحذف المفاتيح بس. إعداداتك وسجل صفقاتك يبقون.{warn}\n\nمتأكد؟",
+                 [[("✅ افصل", f"unlink:{mode}!"), ("↩️ لا", "settings")]])
+        return None
+    u = storage.get_user(ctx.user_id) or {}
+    number = u.get("paper_account" if mode == "paper" else "live_account")
+    detached = storage.detach_trades(ctx.user_id, mode) if open_n else 0
     storage.delete_keys(ctx.user_id, mode)
-    if mode_of(ctx.user_id) == mode == "live":
-        storage.set_setting(ctx.user_id, "mode", "paper")
-    return f"تم فك ربط {mode_name(mode)} وحذف مفاتيحه من البوت."
+    switched = ""
+    if u.get("mode") == mode:
+        if u.get("auto_trade"):
+            storage.set_setting(ctx.user_id, "auto_trade", 0)
+            switched += "\nوقفت التداول التلقائي لأن الحساب انفصل."
+        if mode == "live":
+            storage.set_setting(ctx.user_id, "mode", "paper")
+            switched += "\nرجعتك على Paper 🧪"
+    show_settings(ctx)
+    confirm(ctx, f"تم فصل حساب {mode_name(mode)}{' ' + number if number else ''}. الإعدادات والسجل محفوظة."
+                 + (f"\n{detached} صفقة انحفظت في السجل." if detached else "") + switched
+                 + f"\nتقدر تربط حساب ثاني من «🔗 اربط {mode.capitalize()}».")
+    return None
 
 
 def cmd_unlink(ctx):
@@ -986,7 +1154,7 @@ CALLBACKS = {
     "buy": cb_buy, "buyok": cb_buy_ok, "noop": cb_noop,
     "trades": cb_trades, "trd": cb_trade, "ed": cb_edit, "cls": cb_close, "clsok": cb_close_ok,
     "auto": cb_auto, "settings": cb_settings, "set": cb_set, "setv": cb_set_value, "seti": cb_set_input,
-    "unlink": cb_unlink,
+    "unlink": cb_unlink, "notify": cb_notify, "adj": cb_adj, "adjv": cb_adj_value,
 }
 
 COMMANDS = [
@@ -1033,7 +1201,8 @@ def check_alerts_once():
         _auth_warned.discard(uid)
         if price <= 0:
             continue
-        last = (storage.get_user(uid) or {}).get("last_alert") or ""
+        u = storage.get_user(uid) or {}
+        last = u.get("last_alert") or ""
         msg, new = None, last
         if price >= ALERT_HIGH and last != "high":
             msg, new = (f"🔴 تنبيه: {WATCH_SYMBOL} وصل {both(price)}\n"
@@ -1043,6 +1212,8 @@ def check_alerts_once():
                         f"تحت حد الشراء {both(ALERT_LOW)} - وقت الشراء؟"), "low"
         elif ALERT_LOW < price < ALERT_HIGH:
             new = ""
+        if msg and not u.get("notify_on", 1):
+            msg = None  # notifications off: still track the state, send nothing
         if msg:
             try:
                 tg.send_message(uid, msg, buttons=[[(f"📈 {WATCH_SYMBOL}", f"stk:{WATCH_SYMBOL}")]])

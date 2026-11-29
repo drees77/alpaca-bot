@@ -88,6 +88,9 @@ USER_MIGRATIONS = [
     ("risk_pct", "DOUBLE PRECISION DEFAULT 1.0"),
     ("trade_usd", "DOUBLE PRECISION DEFAULT 1000"),
     ("max_open", "INTEGER DEFAULT 3"),
+    ("notify_on", "INTEGER DEFAULT 1"),
+    ("paper_account", "TEXT"),
+    ("live_account", "TEXT"),
 ]
 
 TRADES_PG = """
@@ -174,8 +177,10 @@ def _reconnect():
 
 
 COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc", "linked_at", "last_alert",
-           "live_key_enc", "live_secret_enc", "mode", "auto_trade", "risk_pct", "trade_usd", "max_open")
-SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3}
+           "live_key_enc", "live_secret_enc", "mode", "auto_trade", "risk_pct", "trade_usd", "max_open",
+           "notify_on", "paper_account", "live_account")
+SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3,
+                     "notify_on": 1}
 
 
 def _row_to_user(row):
@@ -255,7 +260,22 @@ def auto_trade_user_ids():
     return [r[0] for r in rows]
 
 
-SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open"}
+SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open", "notify_on"}
+
+
+def set_account_number(telegram_id, mode, number):
+    col = "paper_account" if mode == "paper" else "live_account"
+    _execute(f"UPDATE users SET {col} = ? WHERE telegram_id = ?", (number, int(telegram_id)))
+
+
+def detach_trades(telegram_id, mode):
+    """Stop managing this user's open trades in one mode (keys removed or another account linked).
+    Rows are kept, only their status changes."""
+    rows = _execute("SELECT id FROM trades WHERE telegram_id = ? AND mode = ? AND status = 'open'",
+                    (int(telegram_id), mode), fetch=True)
+    _execute("UPDATE trades SET status = 'detached' WHERE telegram_id = ? AND mode = ? AND status = 'open'",
+             (int(telegram_id), mode))
+    return len(rows)
 
 
 def set_setting(telegram_id, name, value):
