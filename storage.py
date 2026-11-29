@@ -91,7 +91,21 @@ USER_MIGRATIONS = [
     ("notify_on", "INTEGER DEFAULT 1"),
     ("paper_account", "TEXT"),
     ("live_account", "TEXT"),
+    ("buy_dip_pct", "DOUBLE PRECISION DEFAULT 3"),
+    ("tp_pct", "DOUBLE PRECISION DEFAULT 5"),
+    ("sl_pct", "DOUBLE PRECISION DEFAULT 5"),
+    ("trade_sar", "DOUBLE PRECISION DEFAULT 100"),
+    ("max_loss_sar", "DOUBLE PRECISION DEFAULT 500"),
 ]
+
+SIGNALS_SQL = """
+CREATE TABLE IF NOT EXISTS signals (
+    telegram_id BIGINT NOT NULL,
+    skey TEXT NOT NULL,
+    sent_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (telegram_id, skey)
+)
+"""
 
 TRADES_PG = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -139,6 +153,7 @@ def init():
         except Exception as e:
             print(f"storage: migration {col} failed: {e}")
     _execute(TRADES_PG if _backend == "postgres" else TRADES_SQLITE)
+    _execute(SIGNALS_SQL)
     return _backend
 
 
@@ -178,9 +193,11 @@ def _reconnect():
 
 COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc", "linked_at", "last_alert",
            "live_key_enc", "live_secret_enc", "mode", "auto_trade", "risk_pct", "trade_usd", "max_open",
-           "notify_on", "paper_account", "live_account")
+           "notify_on", "paper_account", "live_account", "buy_dip_pct", "tp_pct", "sl_pct", "trade_sar",
+           "max_loss_sar")
 SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3,
-                     "notify_on": 1}
+                     "notify_on": 1, "buy_dip_pct": 3.0, "tp_pct": 5.0, "sl_pct": 5.0, "trade_sar": 100.0,
+                     "max_loss_sar": 500.0}
 
 
 def _row_to_user(row):
@@ -260,7 +277,40 @@ def auto_trade_user_ids():
     return [r[0] for r in rows]
 
 
-SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open", "notify_on"}
+SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open", "notify_on", "buy_dip_pct", "tp_pct",
+            "sl_pct", "trade_sar", "max_loss_sar"}
+
+
+def signal_sent_recently(telegram_id, key, within):
+    rows = _execute("SELECT sent_at FROM signals WHERE telegram_id = ? AND skey = ?", (int(telegram_id), key),
+                    fetch=True)
+    return bool(rows) and time.time() - rows[0][0] < within
+
+
+def mark_signal(telegram_id, key):
+    _execute("DELETE FROM signals WHERE telegram_id = ? AND skey = ?", (int(telegram_id), key))
+    _execute("INSERT INTO signals (telegram_id, skey, sent_at) VALUES (?, ?, ?)", (int(telegram_id), key, time.time()))
+
+
+def closed_trades(telegram_id, mode=None, since=0.0, limit=500):
+    sql = (f"SELECT {', '.join(TRADE_COLS)} FROM trades WHERE telegram_id = ? AND status = 'closed' "
+           "AND closed_at >= ?")
+    params = [int(telegram_id), float(since)]
+    if mode:
+        sql += " AND mode = ?"
+        params.append(mode)
+    sql += " ORDER BY closed_at DESC LIMIT ?"
+    params.append(int(limit))
+    return [_trade(r) for r in _execute(sql, tuple(params), fetch=True)]
+
+
+def pending_entries(telegram_id=None):
+    sql = f"SELECT {', '.join(TRADE_COLS)} FROM trades WHERE status = 'pending_entry'"
+    params = ()
+    if telegram_id is not None:
+        sql += " AND telegram_id = ?"
+        params = (int(telegram_id),)
+    return [_trade(r) for r in _execute(sql + " ORDER BY id", params, fetch=True)]
 
 
 def set_account_number(telegram_id, mode, number):

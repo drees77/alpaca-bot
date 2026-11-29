@@ -8,7 +8,8 @@ from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
-from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
+from alpaca.trading.requests import (GetOrdersRequest, LimitOrderRequest, MarketOrderRequest, ReplaceOrderRequest,
+                                    StopOrderRequest)
 
 # Liquid large caps scanned for "best opportunity", plus whatever the user holds.
 UNIVERSE = [
@@ -47,6 +48,13 @@ class UserAlpaca:
 
     def buy_market(self, symbol, qty):
         req = MarketOrderRequest(symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY)
+        return _wrap(lambda: self.trading.submit_order(req))
+
+    def buy_limit(self, symbol, qty, price):
+        # Fractional orders must be DAY; whole shares can wait (GTC).
+        tif = TimeInForce.GTC if float(qty) == int(float(qty)) else TimeInForce.DAY
+        req = LimitOrderRequest(symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=tif,
+                                limit_price=round(price, 2))
         return _wrap(lambda: self.trading.submit_order(req))
 
     def sell_market(self, symbol, qty):
@@ -149,6 +157,7 @@ def indicators(bars):
         "volatility_20d_pct": round(vol20 * 100, 2),
         "volume_vs_20d_avg": round(vols[-1] / (_sma(vols, 20) or 1), 2),
         "high_20d": round(max(closes[-20:]), 2),
+        "high_5d": round(max(closes[-5:]), 2),
         "low_20d": round(min(closes[-20:]), 2),
     }
     trs = []

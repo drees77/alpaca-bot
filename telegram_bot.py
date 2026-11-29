@@ -63,7 +63,8 @@ def send_message(chat_id, text, keyboard=True, buttons=None):
         if buttons and n == len(chunks) - 1:
             params["reply_markup"] = inline(buttons)
         elif keyboard and _keyboard:
-            params["reply_markup"] = {"keyboard": _keyboard, "resize_keyboard": True, "is_persistent": True}
+            kb = _keyboard(chat_id) if callable(_keyboard) else _keyboard
+            params["reply_markup"] = {"keyboard": kb, "resize_keyboard": True, "is_persistent": True}
         api("sendMessage", **params)
 
 
