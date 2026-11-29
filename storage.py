@@ -79,6 +79,43 @@ def _connect_postgres(url):
     )
 
 
+# Columns added after the first release. Added with ALTER TABLE so existing rows are kept.
+USER_MIGRATIONS = [
+    ("live_key_enc", "TEXT"),
+    ("live_secret_enc", "TEXT"),
+    ("mode", "TEXT DEFAULT 'paper'"),
+    ("auto_trade", "INTEGER DEFAULT 0"),
+    ("risk_pct", "DOUBLE PRECISION DEFAULT 1.0"),
+    ("trade_usd", "DOUBLE PRECISION DEFAULT 1000"),
+    ("max_open", "INTEGER DEFAULT 3"),
+]
+
+TRADES_PG = """
+CREATE TABLE IF NOT EXISTS trades (
+    id BIGSERIAL PRIMARY KEY,
+    telegram_id BIGINT NOT NULL,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    qty DOUBLE PRECISION NOT NULL,
+    entry_price DOUBLE PRECISION,
+    stop DOUBLE PRECISION,
+    target1 DOUBLE PRECISION,
+    target2 DOUBLE PRECISION,
+    t1_hit INTEGER DEFAULT 0,
+    status TEXT NOT NULL,
+    source TEXT,
+    entry_order_id TEXT,
+    stop_order_id TEXT,
+    opened_at DOUBLE PRECISION,
+    closed_at DOUBLE PRECISION,
+    exit_price DOUBLE PRECISION,
+    realized_pnl DOUBLE PRECISION DEFAULT 0,
+    exit_reason TEXT
+)
+"""
+TRADES_SQLITE = TRADES_PG.replace("id BIGSERIAL PRIMARY KEY", "id INTEGER PRIMARY KEY AUTOINCREMENT")
+
+
 def init():
     global _conn, _backend
     url = (os.environ.get("DATABASE_URL") or "").strip()
@@ -90,7 +127,20 @@ def init():
         _conn = sqlite3.connect(path, check_same_thread=False)
         _backend = f"sqlite ({path})"
     _execute(SCHEMA)
+    for col, decl in USER_MIGRATIONS:
+        try:
+            if _backend == "postgres":
+                _execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} {decl}")
+            elif col not in _sqlite_columns("users"):
+                _execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
+        except Exception as e:
+            print(f"storage: migration {col} failed: {e}")
+    _execute(TRADES_PG if _backend == "postgres" else TRADES_SQLITE)
     return _backend
+
+
+def _sqlite_columns(table):
+    return [r[1] for r in _execute(f"PRAGMA table_info({table})", fetch=True)]
 
 
 def _execute(sql, params=(), fetch=False):
@@ -123,11 +173,19 @@ def _reconnect():
     _conn = _connect_postgres(os.environ["DATABASE_URL"].strip())
 
 
-COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc", "linked_at", "last_alert")
+COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc", "linked_at", "last_alert",
+           "live_key_enc", "live_secret_enc", "mode", "auto_trade", "risk_pct", "trade_usd", "max_open")
+SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3}
 
 
 def _row_to_user(row):
-    return dict(zip(COLUMNS, row)) if row else None
+    if not row:
+        return None
+    user = dict(zip(COLUMNS, row))
+    for k, v in SETTINGS_DEFAULTS.items():
+        if user.get(k) is None:
+            user[k] = v
+    return user
 
 
 def get_user(telegram_id):
@@ -144,31 +202,117 @@ def touch_user(telegram_id, username, first_name):
                  (int(telegram_id), username, first_name))
 
 
-def save_keys(telegram_id, api_key, secret):
-    _execute("UPDATE users SET api_key_enc = ?, secret_enc = ?, linked_at = ?, last_alert = '' WHERE telegram_id = ?",
-             (encrypt(api_key), encrypt(secret), time.time(), int(telegram_id)))
+_KEY_COLS = {"paper": ("api_key_enc", "secret_enc"), "live": ("live_key_enc", "live_secret_enc")}
 
 
-def delete_keys(telegram_id):
-    _execute("UPDATE users SET api_key_enc = NULL, secret_enc = NULL, linked_at = NULL, last_alert = '' "
-             "WHERE telegram_id = ?", (int(telegram_id),))
+def save_keys(telegram_id, api_key, secret, mode="paper"):
+    kc, sc = _KEY_COLS[mode]
+    extra = ", linked_at = ?, last_alert = ''" if mode == "paper" else ""
+    params = [encrypt(api_key), encrypt(secret)] + ([time.time()] if mode == "paper" else []) + [int(telegram_id)]
+    _execute(f"UPDATE users SET {kc} = ?, {sc} = ?{extra} WHERE telegram_id = ?", tuple(params))
 
 
-def get_keys(telegram_id):
-    """Return (api_key, secret) for this user only, or None if not linked / undecryptable."""
+def delete_keys(telegram_id, mode=None):
+    """Delete this user's keys for one mode, or for both when mode is None."""
+    for m in ([mode] if mode else ["paper", "live"]):
+        kc, sc = _KEY_COLS[m]
+        _execute(f"UPDATE users SET {kc} = NULL, {sc} = NULL WHERE telegram_id = ?", (int(telegram_id),))
+    if mode in (None, "live"):
+        _execute("UPDATE users SET mode = 'paper' WHERE telegram_id = ?", (int(telegram_id),))
+    if mode in (None, "paper"):
+        _execute("UPDATE users SET linked_at = NULL, last_alert = '' WHERE telegram_id = ?", (int(telegram_id),))
+
+
+def get_keys(telegram_id, mode=None):
+    """(api_key, secret) for this user only. mode=None means the user's current mode."""
     user = get_user(telegram_id)
-    if not user or not user["api_key_enc"] or not user["secret_enc"]:
+    if not user:
         return None
-    key, secret = decrypt(user["api_key_enc"]), decrypt(user["secret_enc"])
+    mode = mode or user["mode"]
+    kc, sc = _KEY_COLS.get(mode, _KEY_COLS["paper"])
+    if not user[kc] or not user[sc]:
+        return None
+    key, secret = decrypt(user[kc]), decrypt(user[sc])
     if not key or not secret:
         return None
     return key, secret
 
 
+def has_keys(telegram_id, mode):
+    user = get_user(telegram_id)
+    kc, sc = _KEY_COLS[mode]
+    return bool(user and user[kc] and user[sc])
+
+
 def linked_user_ids():
-    rows = _execute("SELECT telegram_id FROM users WHERE api_key_enc IS NOT NULL AND secret_enc IS NOT NULL",
-                    fetch=True)
+    rows = _execute("SELECT telegram_id FROM users WHERE (api_key_enc IS NOT NULL AND secret_enc IS NOT NULL) "
+                    "OR (live_key_enc IS NOT NULL AND live_secret_enc IS NOT NULL)", fetch=True)
     return [r[0] for r in rows]
+
+
+def auto_trade_user_ids():
+    rows = _execute("SELECT telegram_id FROM users WHERE auto_trade = 1", fetch=True)
+    return [r[0] for r in rows]
+
+
+SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open"}
+
+
+def set_setting(telegram_id, name, value):
+    if name not in SETTABLE:
+        raise ValueError(name)
+    _execute(f"UPDATE users SET {name} = ? WHERE telegram_id = ?", (value, int(telegram_id)))
+
+
+# ---------- trades (each row belongs to one user) ----------
+
+TRADE_COLS = ("id", "telegram_id", "mode", "symbol", "qty", "entry_price", "stop", "target1", "target2", "t1_hit",
+              "status", "source", "entry_order_id", "stop_order_id", "opened_at", "closed_at", "exit_price",
+              "realized_pnl", "exit_reason")
+
+
+def _trade(row):
+    return dict(zip(TRADE_COLS, row)) if row else None
+
+
+def create_trade(telegram_id, mode, symbol, qty, stop, target1, target2, source):
+    sql = ("INSERT INTO trades (telegram_id, mode, symbol, qty, stop, target1, target2, t1_hit, status, source, "
+           "opened_at, realized_pnl) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?, 0)")
+    params = (int(telegram_id), mode, symbol, float(qty), stop, target1, target2, source, time.time())
+    if _backend == "postgres":
+        return _execute(sql + " RETURNING id", params, fetch=True)[0][0]
+    with _lock:
+        cur = _conn.cursor()
+        cur.execute(sql, params)
+        _conn.commit()
+        return cur.lastrowid
+
+
+def update_trade(trade_id, **fields):
+    bad = set(fields) - set(TRADE_COLS[2:])
+    if bad:
+        raise ValueError(bad)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    _execute(f"UPDATE trades SET {sets} WHERE id = ?", tuple(fields.values()) + (int(trade_id),))
+
+
+def get_trade(trade_id, telegram_id):
+    """A trade only if it belongs to this user."""
+    rows = _execute(f"SELECT {', '.join(TRADE_COLS)} FROM trades WHERE id = ? AND telegram_id = ?",
+                    (int(trade_id), int(telegram_id)), fetch=True)
+    return _trade(rows[0]) if rows else None
+
+
+def open_trades(telegram_id=None, mode=None):
+    sql = f"SELECT {', '.join(TRADE_COLS)} FROM trades WHERE status = 'open'"
+    params = []
+    if telegram_id is not None:
+        sql += " AND telegram_id = ?"
+        params.append(int(telegram_id))
+    if mode:
+        sql += " AND mode = ?"
+        params.append(mode)
+    return [_trade(r) for r in _execute(sql + " ORDER BY id", tuple(params), fetch=True)]
 
 
 def set_last_alert(telegram_id, value):

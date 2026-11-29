@@ -7,8 +7,8 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import QueryOrderStatus
-from alpaca.trading.requests import GetOrdersRequest
+from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
+from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
 
 # Liquid large caps scanned for "best opportunity", plus whatever the user holds.
 UNIVERSE = [
@@ -36,9 +36,42 @@ def _wrap(fn):
 class UserAlpaca:
     """Alpaca clients bound to ONE user's keys. Never shared between users."""
 
-    def __init__(self, api_key, secret):
-        self.trading = TradingClient(api_key, secret, paper=True)
+    def __init__(self, api_key, secret, paper=True):
+        self.paper = paper
+        self.trading = TradingClient(api_key, secret, paper=paper)
         self.data = StockHistoricalDataClient(api_key, secret)
+
+    # ----- trading -----
+    def clock(self):
+        return _wrap(self.trading.get_clock)
+
+    def buy_market(self, symbol, qty):
+        req = MarketOrderRequest(symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY)
+        return _wrap(lambda: self.trading.submit_order(req))
+
+    def sell_market(self, symbol, qty):
+        req = MarketOrderRequest(symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.DAY)
+        return _wrap(lambda: self.trading.submit_order(req))
+
+    def place_stop(self, symbol, qty, stop_price):
+        req = StopOrderRequest(symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.GTC,
+                               stop_price=round(stop_price, 2))
+        return _wrap(lambda: self.trading.submit_order(req))
+
+    def replace_stop(self, order_id, qty=None, stop_price=None):
+        req = ReplaceOrderRequest(qty=qty, stop_price=round(stop_price, 2) if stop_price else None)
+        return _wrap(lambda: self.trading.replace_order_by_id(order_id, req))
+
+    def cancel_order(self, order_id):
+        try:
+            _wrap(lambda: self.trading.cancel_order_by_id(order_id))
+        except AuthError:
+            raise
+        except Exception:
+            pass  # already filled/cancelled
+
+    def get_order(self, order_id):
+        return _wrap(lambda: self.trading.get_order_by_id(order_id))
 
     def account(self):
         return _wrap(self.trading.get_account)
@@ -67,9 +100,9 @@ class UserAlpaca:
         return {sym: list(bars) for sym, bars in data.items() if bars}
 
 
-def verify_keys(api_key, secret):
-    """Return the account if the keys work on Paper, raise AuthError if rejected."""
-    return UserAlpaca(api_key, secret).account()
+def verify_keys(api_key, secret, paper=True):
+    """Return the account if the keys work on Paper (or Live), raise AuthError if rejected."""
+    return UserAlpaca(api_key, secret, paper=paper).account()
 
 
 # ---------- indicators ----------
@@ -118,8 +151,25 @@ def indicators(bars):
         "high_20d": round(max(closes[-20:]), 2),
         "low_20d": round(min(closes[-20:]), 2),
     }
+    trs = []
+    for prev, cur in zip(bars[-15:-1], bars[-14:]):
+        h, l, pc = float(cur.high), float(cur.low), float(prev.close)
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    ind["atr14"] = round(sum(trs) / len(trs), 2) if trs else round(closes[-1] * vol20, 2)
     ind["score"] = round(score(ind), 2)
     return ind
+
+
+def is_strong(ind):
+    """Strict filter for automatic entries: uptrend, momentum, not overbought, not too volatile."""
+    return (
+        ind["score"] >= 15
+        and ind["close"] > ind["sma20"]
+        and (ind["sma50"] is None or ind["sma20"] > ind["sma50"])
+        and 50 <= ind["rsi14"] <= 70
+        and ind["volatility_20d_pct"] <= 3.5
+        and ind["ret_5d_pct"] > 0
+    )
 
 
 def score(ind):

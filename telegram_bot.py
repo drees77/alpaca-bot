@@ -49,13 +49,33 @@ def api(method, **params):
     return data["result"]
 
 
-def send_message(chat_id, text, keyboard=True):
+def inline(rows):
+    """rows: [[(label, callback_data), ...], ...] -> Telegram inline keyboard."""
+    return {"inline_keyboard": [[{"text": t, "callback_data": d[:64]} for t, d in row] for row in rows if row]}
+
+
+def send_message(chat_id, text, keyboard=True, buttons=None):
     text = text or "-"
-    for start in range(0, len(text), MAX_LEN):
-        params = {"chat_id": chat_id, "text": text[start:start + MAX_LEN], "disable_web_page_preview": True}
-        if keyboard and _keyboard:
+    chunks = [text[i:i + MAX_LEN] for i in range(0, len(text), MAX_LEN)]
+    for n, chunk in enumerate(chunks):
+        params = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True}
+        if buttons and n == len(chunks) - 1:
+            params["reply_markup"] = inline(buttons)
+        elif keyboard and _keyboard:
             params["reply_markup"] = {"keyboard": _keyboard, "resize_keyboard": True, "is_persistent": True}
         api("sendMessage", **params)
+
+
+def edit_message(chat_id, message_id, text, buttons=None):
+    params = {"chat_id": chat_id, "message_id": message_id, "text": (text or "-")[:MAX_LEN],
+              "disable_web_page_preview": True}
+    if buttons:
+        params["reply_markup"] = inline(buttons)
+    try:
+        api("editMessageText", **params)
+    except RuntimeError as e:
+        if "message is not modified" not in str(e):
+            send_message(chat_id, text, buttons=buttons)
 
 
 def delete_message(chat_id, message_id):
@@ -68,11 +88,13 @@ def delete_message(chat_id, message_id):
 
 
 class Ctx:
-    def __init__(self, msg):
+    def __init__(self, msg, callback=None):
         self.msg = msg
+        self.callback = callback
+        self.data = callback.get("data", "") if callback else ""
         self.chat_id = msg["chat"]["id"]
         self.chat_type = msg["chat"].get("type", "private")
-        sender = msg.get("from") or {}
+        sender = (callback or msg).get("from") or {}
         self.user_id = sender.get("id", self.chat_id)
         self.username = sender.get("username")
         self.first_name = sender.get("first_name") or ""
@@ -80,8 +102,22 @@ class Ctx:
         self.text = (msg.get("text") or "").strip()
         self.message_id = msg.get("message_id")
 
-    def reply(self, text, keyboard=True):
-        send_message(self.chat_id, text, keyboard)
+    def reply(self, text, keyboard=True, buttons=None):
+        send_message(self.chat_id, text, keyboard, buttons)
+
+    def show(self, text, buttons=None):
+        """Edit the message the button was on (keeps navigation in one message), or send a new one."""
+        if self.callback:
+            edit_message(self.chat_id, self.message_id, text, buttons)
+        else:
+            send_message(self.chat_id, text, buttons=buttons)
+
+    def answer(self, text=None):
+        if self.callback:
+            try:
+                api("answerCallbackQuery", callback_query_id=self.callback["id"], text=text or "")
+            except Exception:
+                pass
 
     def typing(self):
         try:
@@ -128,7 +164,30 @@ def _handle(msg, routes, default, intercept):
                 pass
 
 
-def run_bot(routes, default, intercept=None, commands=None):
+def _handle_callback(cb, callbacks):
+    msg = cb.get("message") or {"chat": {"id": cb["from"]["id"], "type": "private"}, "message_id": None}
+    ctx = Ctx(msg, cb)
+    print(f"telegram: button from user {ctx.user_id}: {ctx.data[:30]!r}", flush=True)
+    prefix, _, arg = ctx.data.partition(":")
+    with _user_lock(ctx.user_id):
+        try:
+            fn = callbacks.get(prefix)
+            if not fn:
+                ctx.answer("هذا الزر قديم")
+                return
+            ctx.answer()
+            reply = fn(ctx, arg)
+            if reply:
+                ctx.reply(reply)
+        except Exception as e:
+            print(f"telegram: callback error for {ctx.data[:30]!r}: {type(e).__name__}: {e}", flush=True)
+            try:
+                ctx.reply("صار خطأ وأنا أجهز الرد، جرب مرة ثانية بعد شوي.")
+            except Exception:
+                pass
+
+
+def run_bot(routes, default, intercept=None, commands=None, callbacks=None):
     if not get_token():
         print("telegram: BOT_TOKEN / TELEGRAM_TOKEN is not set; telegram bot NOT started", flush=True)
         return
@@ -147,12 +206,15 @@ def run_bot(routes, default, intercept=None, commands=None):
                     except Exception as e:
                         print(f"telegram: setMyCommands failed: {e}", flush=True)
                 offset = 0
-            updates = api("getUpdates", offset=offset, timeout=POLL_TIMEOUT, allowed_updates=["message"])
+            updates = api("getUpdates", offset=offset, timeout=POLL_TIMEOUT,
+                          allowed_updates=["message", "callback_query"])
             for upd in updates:
                 offset = upd["update_id"] + 1
                 msg = upd.get("message")
                 if msg and msg.get("text"):
                     _pool.submit(_handle, msg, routes, default, intercept)
+                elif upd.get("callback_query") and callbacks:
+                    _pool.submit(_handle_callback, upd["callback_query"], callbacks)
             backoff = 1
         except Exception as e:
             # Network errors, 401 (bad token), 409 (another instance polling the same bot,
@@ -162,10 +224,10 @@ def run_bot(routes, default, intercept=None, commands=None):
             backoff = min(backoff * 2, 60)
 
 
-def start_bot_thread(routes, default, intercept=None, keyboard=None, commands=None):
+def start_bot_thread(routes, default, intercept=None, keyboard=None, commands=None, callbacks=None):
     global _keyboard
     _keyboard = keyboard
-    t = threading.Thread(target=run_bot, args=(routes, default, intercept, commands),
+    t = threading.Thread(target=run_bot, args=(routes, default, intercept, commands, callbacks),
                          name="telegram-bot", daemon=True)
     t.start()
     return t
