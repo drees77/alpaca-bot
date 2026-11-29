@@ -11,6 +11,7 @@ Handlers receive a Ctx and may call ctx.reply(...) any number of times; a string
 they return is sent as a reply too.
 """
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -139,6 +140,14 @@ def match(text, routes):
     return None
 
 
+_SECRETISH = re.compile(r"[A-Za-z0-9/+=_-]{12,}")
+
+
+def safe_log_text(text):
+    """Never write keys/secrets to the logs: mask any long token."""
+    return _SECRETISH.sub("***", text or "")[:30]
+
+
 def _user_lock(user_id):
     with _user_locks_guard:
         return _user_locks.setdefault(user_id, threading.Lock())
@@ -146,7 +155,7 @@ def _user_lock(user_id):
 
 def _handle(msg, routes, default, intercept):
     ctx = Ctx(msg)
-    print(f"telegram: message from user {ctx.user_id}: {ctx.text[:30]!r}", flush=True)
+    print(f"telegram: message from user {ctx.user_id}: {safe_log_text(ctx.text)!r}", flush=True)
     # One message at a time per user (keeps multi-step flows in order); users run in parallel.
     with _user_lock(ctx.user_id):
         try:
@@ -157,7 +166,7 @@ def _handle(msg, routes, default, intercept):
             if reply:
                 ctx.reply(reply)
         except Exception as e:
-            print(f"telegram: handler error for {ctx.text[:30]!r}: {type(e).__name__}: {e}", flush=True)
+            print(f"telegram: handler error for {safe_log_text(ctx.text)!r}: {type(e).__name__}: {e}", flush=True)
             try:
                 ctx.reply("صار خطأ وأنا أجهز الرد، جرب مرة ثانية بعد شوي.")
             except Exception:
