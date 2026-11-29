@@ -95,8 +95,9 @@ def get_price(symbol):
 BTN_AI = "🤖 تحليل AI"
 BTN_PORTFOLIO = "💼 محفظتي"
 BTN_REPORT = "📊 التقرير"
+BTN_ACCOUNT = "👤 حسابي"
 BTN_SETTINGS = "⚙️ الإعدادات"
-KEYBOARD = [[BTN_AI, BTN_PORTFOLIO], [BTN_REPORT, BTN_SETTINGS]]
+KEYBOARD = [[BTN_AI, BTN_PORTFOLIO], [BTN_REPORT, BTN_ACCOUNT], [BTN_SETTINGS]]
 
 last_alert = ""
 
@@ -177,6 +178,23 @@ def cmd_report(msg):
     )
 
 
+def cmd_account(msg):
+    user = msg.get("from") or {}
+    name = " ".join(x for x in (user.get("first_name"), user.get("last_name")) if x) or "-"
+    lines = [
+        "👤 حسابي",
+        f"الاسم: {name}",
+        f"المعرف: @{user['username']}" if user.get("username") else "المعرف: -",
+        f"رقم المحادثة: {msg['chat']['id']}",
+    ]
+    try:
+        acct = trading_client.get_account()
+        lines.append(f"حساب Alpaca: {acct.status} ({'Paper' if PAPER else 'Live'})")
+    except Exception as e:
+        lines.append(f"حساب Alpaca: {alpaca_error(e)}")
+    return "\n".join(lines)
+
+
 def cmd_settings(msg):
     return (
         "⚙️ الإعدادات\n"
@@ -202,6 +220,7 @@ telegram_bot.start_bot_thread(
         "تحليل": cmd_analysis,
         "محفظتي": cmd_portfolio,
         "التقرير": cmd_report,
+        "حسابي": cmd_account,
         "الإعدادات": cmd_settings,
     },
     cmd_unknown,
