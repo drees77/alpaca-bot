@@ -88,7 +88,15 @@ BTN_TOP3 = "🏆 افضل 3 فرص"
 BTN_SETTINGS = "⚙️ الاعدادات"
 BTN_PNL = "📒 سجل الارباح"
 BTN_ACCOUNT = "👤 حسابي"
-BTN_REGISTER = "📝 تسجيل جديد"
+BTN_SIGNUP = "🌐 التسجيل في Alpaca"
+BTN_FUND = "💰 شحن الرصيد"
+BTN_LINK = "🔗 ربط حساب Alpaca"
+BTN_REGISTER = BTN_LINK
+
+# Alpaca's own pages. The bot never takes money or sign-ups itself: users sign up and fund at Alpaca.
+ALPACA_SIGNUP_URL = os.environ.get("ALPACA_SIGNUP_URL") or "https://app.alpaca.markets/signup"
+ALPACA_FUNDING_URL = os.environ.get("ALPACA_FUNDING_URL") or "https://app.alpaca.markets/"
+ALPACA_KEYS_URL = os.environ.get("ALPACA_KEYS_URL") or "https://app.alpaca.markets/"
 
 
 def mode_of(uid):
@@ -118,7 +126,8 @@ def keyboard_for(uid):
         [BTN_SETTINGS, BTN_PNL],
         ["MANUAL ✅" if not auto else "MANUAL", "AUTO ✅" if auto else "AUTO"],
         [f"الوضع: {'Paper' if mode == 'paper' else 'Live'}", BTN_ACCOUNT],
-        [BTN_REGISTER],
+        [BTN_SIGNUP, BTN_FUND],
+        [BTN_LINK],
     ]
 
 
@@ -222,11 +231,13 @@ CANCEL_WORDS = ("/cancel", "/الغاء", "/إلغاء", "إلغاء", "الغا
 def cmd_link(ctx):
     if ctx.chat_type != "private":
         return "🔒 التسجيل يكون في محادثة خاصة مع البوت بس، عشان ما يشوف أحد مفاتيحك."
-    paper = "✅" if storage.has_keys(ctx.user_id, "paper") else "❌"
-    live = "✅" if storage.has_keys(ctx.user_id, "live") else "❌"
-    ctx.reply(f"📝 تسجيل جديد / ربط حساب Alpaca\nPaper 🧪: {paper} مربوط\nLive 💰: {live} مربوط\n\n"
-              "اختر الحساب (لو مربوط، الربط الجديد يبدّله):",
-              buttons=[[("🧪 Paper", "link:paper"), ("💰 Live", "link:live")]])
+    paper = "✅ مربوط" if storage.has_keys(ctx.user_id, "paper") else "❌ مو مربوط"
+    live = "✅ مربوط" if storage.has_keys(ctx.user_id, "live") else "❌ مو مربوط"
+    ctx.reply(f"🔗 ربط حساب Alpaca\nPaper 🧪: {paper}\nLive 💰: {live}\n\n"
+              "اختر الحساب (لو مربوط، الربط الجديد يبدّله).\n"
+              "المفاتيح تنحفظ مشفّرة، وما يشوفها أحد غيرك.",
+              buttons=[[("🧪 Paper", "link:paper"), ("💰 Live", "link:live")],
+                       [("🌐 ما عندي حساب Alpaca", ALPACA_SIGNUP_URL)]])
 
 
 def cb_link(ctx, mode):
@@ -239,11 +250,11 @@ def cb_link(ctx, mode):
     where = "Paper Trading" if mode == "paper" else "Live Trading"
     ctx.reply(
         f"🔗 ربط حساب {mode_name(mode)}\n\n"
-        f"1) افتح app.alpaca.markets وبدّل لـ {where}\n"
+        f"1) افتح لوحة Alpaca (الزر تحت) وبدّل لـ {where}\n"
         "2) من API Keys اضغط Generate New Keys\n"
         f"3) الصق لي هنا الـ Key ID (يبدأ بـ {prefix})\n\n"
-        "بحذف رسائل المفاتيح من المحادثة بعد ما أقرأها.",
-        buttons=[[("↩️ إلغاء", "cancel")]])
+        "بحذف رسائل المفاتيح من المحادثة بعد ما أقرأها، وأحفظها مشفّرة.",
+        buttons=[[("🌐 افتح لوحة Alpaca", ALPACA_KEYS_URL)], [("↩️ إلغاء", "cancel")]])
 
 
 def _link_step(ctx, state):
@@ -414,6 +425,48 @@ def cmd_cancel(ctx):
     return cb_cancel(ctx, "")
 
 
+# ---------- Alpaca sign-up and funding (on Alpaca's own site) ----------
+
+def cmd_signup(ctx):
+    ctx.reply("🌐 التسجيل في Alpaca\n"
+              "التسجيل يكون في موقع Alpaca الرسمي (البوت ما يسجل ولا يستلم فلوس).\n\n"
+              "1) اضغط الزر تحت وسجّل حسابك في Alpaca\n"
+              "2) بعد التسجيل، من لوحة Alpaca افتح API Keys واضغط Generate New Keys\n"
+              "   (Paper Trading للتجربة، أو Live لحسابك الحقيقي)\n"
+              f"3) ارجع هنا واضغط «{BTN_LINK}» والصق المفاتيح",
+              buttons=[[("🌐 افتح التسجيل في Alpaca", ALPACA_SIGNUP_URL)],
+                       [("🔗 ربط حساب Alpaca", "linkmenu")]])
+
+
+def cmd_fund(ctx):
+    mode = mode_of(ctx.user_id)
+    lines = ["💰 شحن الرصيد",
+             "الشحن يكون من داخل حسابك في Alpaca (Banking / Transfers)، بطرق الدفع اللي Alpaca يدعمها لبلدك.",
+             "البوت ما يستلم فلوس، ورصيدك الجديد يطلع هنا تلقائي أول ما يوصل حسابك في Alpaca.", ""]
+    ua = trading.user_client(ctx.user_id, mode)
+    if ua:
+        try:
+            acct = ua.account()
+            lines += [f"رصيدك الحين ({mode_name(mode)}):",
+                      f"القيمة: {both(acct.equity)}",
+                      f"الكاش: {both(acct.cash)}",
+                      f"القوة الشرائية: {both(acct.buying_power)}"]
+        except alp.AuthError:
+            lines.append("❌ Alpaca رفض مفاتيحك، اربط من جديد.")
+    else:
+        lines.append(f"حسابك مو مربوط بعد، اضغط «{BTN_LINK}».")
+    if mode == "paper":
+        lines += ["", "ℹ️ حساب Paper فلوس وهمية، ما ينشحن. تقدر تغيّر رصيده من لوحة Alpaca (Reset Account). "
+                      "الشحن الحقيقي يكون لحساب Live."]
+    ctx.reply("\n".join(lines), buttons=[[("💰 افتح Alpaca للشحن", ALPACA_FUNDING_URL)],
+                                          [("🔄 حدّث رصيدي", "fund")]])
+
+
+def cb_fund(ctx, arg):
+    cmd_fund(ctx)
+    return None
+
+
 # ---------- welcome / account ----------
 
 def cmd_start(ctx):
@@ -426,7 +479,13 @@ def cmd_start(ctx):
              f"نمط التداول: {style}",
              ai_line]
     if not storage.has_keys(ctx.user_id, mode):
-        lines += ["", f"🔗 حسابك {mode_name(mode)} مو مربوط، اضغط «{BTN_REGISTER}» عشان تبدأ."]
+        lines += ["", SEP, "تبدأ بثلاث خطوات:",
+                  f"1) {BTN_SIGNUP}: سجّل في موقع Alpaca الرسمي",
+                  f"2) {BTN_FUND}: اشحن رصيدك من Alpaca (لحساب Live)",
+                  f"3) {BTN_LINK}: الصق الـ API Key والـ Secret هنا"]
+        ctx.reply("\n".join(lines), buttons=[[("🌐 التسجيل في Alpaca", ALPACA_SIGNUP_URL)],
+                                              [("🔗 ربط حساب Alpaca", "linkmenu")]])
+        return None
     return "\n".join(lines)
 
 
@@ -1466,8 +1525,26 @@ def _fmt_day(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d") if ts else "-"
 
 
+def _balances():
+    """Live balance of every linked user in their current mode, fetched in parallel (admin only)."""
+    from concurrent.futures import ThreadPoolExecutor
+    users = [u for u in storage.all_users() if u["api_key_enc"] or u["live_key_enc"]]
+
+    def one(u):
+        mode = u["mode"] if storage.has_keys(u["telegram_id"], u["mode"]) else (
+            "paper" if u["api_key_enc"] else "live")
+        ua = trading.user_client(u["telegram_id"], mode)
+        try:
+            return u["telegram_id"], (mode, float(ua.account().equity)) if ua else (mode, None)
+        except Exception:
+            return u["telegram_id"], (mode, None)
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return dict(ex.map(one, users))
+
+
 def admin_summary():
     users = storage.all_users()
+    bal = _balances()
     pnl = storage.pnl_by_user()
     paper = sum(1 for u in users if u["mode"] == "paper")
     live = sum(1 for u in users if u["mode"] == "live")
@@ -1476,9 +1553,13 @@ def admin_summary():
     total = sum(d["realized"] for d in pnl.values())
     week = time.time() - 7 * 86400
     new_week = sum(1 for u in users if (u["created_at"] or 0) >= week)
+    paper_total = sum(v for m, v in bal.values() if v and m == "paper")
+    live_total = sum(v for m, v in bal.values() if v and m == "live")
     return (f"👑 لوحة الأدمن\n{SEP}\n"
             f"👥 المسجلين: {len(users)} (جديد هالأسبوع: {new_week})\n"
             f"🔗 ربطوا Alpaca: {linked}\n"
+            f"💰 مجموع الأرصدة Live: {both(live_total)}\n"
+            f"🧪 مجموع الأرصدة Paper: {both(paper_total)}\n"
             f"🧪 على Paper: {paper} | 💰 على Live: {live}\n"
             f"🤖 AUTO: {auto} | 🔔 MANUAL: {len(users) - auto}\n"
             f"💹 مجموع أرباح/خسائر الكل: {signed_both(total)}\n{SEP}\n"
@@ -1500,6 +1581,7 @@ def cmd_admin(ctx):
 def admin_users_text():
     users = storage.all_users()
     pnl = storage.pnl_by_user()
+    bal = _balances()
     lines = [f"👥 المستخدمين ({len(users)})"]
     for i, u in enumerate(users, 1):
         d = pnl.get(u["telegram_id"], {"realized": 0.0, "wins": 0, "losses": 0, "open": 0})
@@ -1512,6 +1594,9 @@ def admin_users_text():
                      f"ID: {u['telegram_id']} | سجل: {_fmt_day(u['created_at'])}\n"
                      f"الوضع: {mode_name(u['mode'])} | {style_of(u)} | {'🔔' if u['notify_on'] else '🔕'}\n"
                      f"الحسابات: {', '.join(accts) if accts else '❌ ما ربط'}\n"
+                     + (f"الرصيد ({bal[u['telegram_id']][0].capitalize()}): "
+                        f"{both(bal[u['telegram_id']][1]) if bal[u['telegram_id']][1] is not None else 'ما قدرت أقرأه'}\n"
+                        if u["telegram_id"] in bal else "") +
                      f"الربح/الخسارة: {signed_both(d['realized'])} | ✅ {d['wins']} 🔻 {d['losses']} | مفتوحة {d['open']}")
     return "\n".join(lines)
 
@@ -1586,7 +1671,8 @@ ROUTES = [
     ("/admin", lambda ctx: cmd_admin(ctx)),
     ("/start", cmd_start), ("/help", cmd_start), ("/cancel", cmd_cancel),
     ("/ربط", cmd_link), ("/link", cmd_link),
-    ("تسجيل جديد", cmd_link), ("ربط", cmd_link),
+    ("التسجيل في Alpaca", cmd_signup), ("شحن", cmd_fund),
+    ("ربط حساب", cmd_link), ("تسجيل جديد", cmd_link), ("ربط", cmd_link),
     ("افضل 3", cmd_top3), ("أفضل 3", cmd_top3),
     ("أفضل فرصة", cmd_best), ("افضل فرصة", cmd_best),
     ("تحليل", cmd_ai_analysis),
@@ -1613,7 +1699,7 @@ CALLBACKS = {
     "report": lambda ctx, a: cmd_report(ctx), "pnl": lambda ctx, a: cmd_pnl(ctx), "cxp": cb_cancel_pending,
     "settings": cb_settings, "amounts": cb_amounts, "set": cb_set, "setv": cb_set_value, "seti": cb_set_input,
     "notify": cb_notify, "unlink": cb_unlink,
-    "adm": lambda ctx, a: cb_admin(ctx, a),
+    "adm": lambda ctx, a: cb_admin(ctx, a), "fund": cb_fund,
 }
 
 COMMANDS = [("start", "القائمة الرئيسية"), ("cancel", "إلغاء")]
@@ -1766,6 +1852,43 @@ def signals_user(uid):
             break
 
 
+def deposits_once():
+    """New cash deposits at Alpaca -> «💰 وصل شحن» with the new balance. First run only records a baseline."""
+    for uid in storage.linked_user_ids():
+        for mode in ("live", "paper"):
+            if not storage.has_keys(uid, mode):
+                continue
+            ua = trading.user_client(uid, mode)
+            try:
+                acts = ua.deposits()
+            except Exception as e:
+                print(f"deposits: user {uid} {mode}: {type(e).__name__}")
+                continue
+            key = f"dep:{uid}:{mode}"
+            seen = storage.get_app_setting(key)
+            ids = [a.get("id") for a in acts if a.get("id")]
+            if ids:
+                storage.set_app_setting(key, ids[0])
+            if seen is None:
+                continue  # baseline
+            new = []
+            for a in acts:
+                if a.get("id") == seen:
+                    break
+                new.append(a)
+            if not new:
+                continue
+            try:
+                acct = ua.account()
+                bal = f"\nرصيدك الجديد: {both(acct.equity)} | الكاش: {both(acct.cash)}"
+            except Exception:
+                bal = ""
+            for a in reversed(new):
+                amt = float(a.get("net_amount") or 0)
+                notify(uid, f"💰 وصل شحن لحسابك في Alpaca ({mode_name(mode)}): {signed_both(amt)}{bal}")
+                print(f"deposits: user {uid} {mode} deposit seen")
+
+
 def signals_once():
     for uid in storage.linked_user_ids():
         try:
@@ -1779,9 +1902,9 @@ def signals_once():
 
 
 def background_loop():
-    last = {"alerts": 0, "manage": 0, "signals": 0}
+    last = {"alerts": 0, "manage": 0, "signals": 0, "deposits": 0}
     jobs = [("manage", MANAGE_EVERY, manage_trades_once), ("alerts", ALERT_EVERY, check_alerts_once),
-            ("signals", SIGNAL_EVERY, signals_once)]
+            ("signals", SIGNAL_EVERY, signals_once), ("deposits", 600, deposits_once)]
     while True:
         now = time.time()
         for name, every, fn in jobs:

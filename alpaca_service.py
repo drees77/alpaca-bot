@@ -78,6 +78,12 @@ class UserAlpaca:
         except Exception:
             pass  # already filled/cancelled
 
+    def deposits(self, limit=20):
+        """Cash deposits (CSD) on this account, newest first, as raw dicts from Alpaca."""
+        acts = _wrap(lambda: self.trading.get("/account/activities/CSD",
+                                              {"direction": "desc", "page_size": limit}))
+        return [a for a in (acts or []) if isinstance(a, dict)]
+
     def get_order(self, order_id):
         return _wrap(lambda: self.trading.get_order_by_id(order_id))
 

@@ -52,7 +52,11 @@ def api(method, **params):
 
 def inline(rows):
     """rows: [[(label, callback_data), ...], ...] -> Telegram inline keyboard."""
-    return {"inline_keyboard": [[{"text": t, "callback_data": d[:64]} for t, d in row] for row in rows if row]}
+    def button(t, d):
+        if d.startswith(("https://", "http://")):
+            return {"text": t, "url": d}  # opens the link (e.g. Alpaca's own site)
+        return {"text": t, "callback_data": d[:64]}
+    return {"inline_keyboard": [[button(t, d) for t, d in row] for row in rows if row]}
 
 
 def send_message(chat_id, text, keyboard=True, buttons=None):
