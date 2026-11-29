@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.historical.news import NewsClient
+from alpaca.data.requests import NewsRequest
 from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
@@ -15,6 +17,12 @@ from alpaca.trading.requests import (GetOrdersRequest, LimitOrderRequest, Market
 UNIVERSE = [
     "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AVGO", "JPM", "V",
     "MA", "UNH", "XOM", "LLY", "COST", "NFLX", "AMD", "CRM", "ORCL", "WMT",
+]
+# Wider list for «أفضل سهم اليوم» and «سهم نازل»: large, liquid US stocks.
+MARKET = UNIVERSE + [
+    "ADBE", "QCOM", "INTC", "CSCO", "PEP", "KO", "MRK", "ABBV", "PFE", "BAC",
+    "WFC", "DIS", "NKE", "MCD", "HD", "LOW", "BA", "CAT", "GE", "IBM",
+    "UBER", "PYPL", "SHOP", "SBUX", "TGT", "CVX", "T", "VZ", "PLTR", "MU",
 ]
 FEED = DataFeed.IEX  # works on Alpaca's free data plan
 
@@ -41,6 +49,18 @@ class UserAlpaca:
         self.paper = paper
         self.trading = TradingClient(api_key, secret, paper=paper)
         self.data = StockHistoricalDataClient(api_key, secret)
+        self._keys = (api_key, secret)
+
+    def news(self, symbol, limit=3):
+        """Latest headlines for one symbol from Alpaca's news feed ([] if unavailable)."""
+        try:
+            client = NewsClient(*self._keys)
+            res = client.get_news(NewsRequest(symbols=symbol, limit=limit))
+            items = getattr(res, "data", {}).get("news", []) if hasattr(res, "data") else []
+            return [{"headline": getattr(n, "headline", ""), "created_at": str(getattr(n, "created_at", ""))[:10]}
+                    for n in items]
+        except Exception:
+            return []
 
     # ----- trading -----
     def clock(self):

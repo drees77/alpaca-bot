@@ -72,7 +72,7 @@ def make_plan(symbol, entry, amount_sar, sl_pct, tp_pct, qty=None, stop=None, ta
               equity=None):
     """Shares from the amount (fractional allowed), stop/targets from the user's percentages.
     Any of qty/stop/target1/target2 can be overridden (user edits)."""
-    entry = round(float(entry), 2)
+    entry = round(float(entry), 4)  # keep SAR prices typed by the user exact; orders round to cents
     amount_usd = float(amount_sar) / SAR_RATE
     if qty is None:
         qty = math.floor(amount_usd / entry * 10000) / 10000 if entry > 0 else 0

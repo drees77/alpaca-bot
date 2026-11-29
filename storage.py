@@ -97,6 +97,11 @@ USER_MIGRATIONS = [
     ("trade_sar", "DOUBLE PRECISION DEFAULT 100"),
     ("max_loss_sar", "DOUBLE PRECISION DEFAULT 500"),
     ("created_at", "DOUBLE PRECISION"),
+    ("full_auto", "INTEGER DEFAULT 0"),
+    ("full_auto_since", "DOUBLE PRECISION"),
+    ("auto_paused_until", "DOUBLE PRECISION DEFAULT 0"),
+    ("nickname", "TEXT"),
+    ("blocked_symbols", "TEXT DEFAULT ''"),
 ]
 
 APP_SETTINGS_SQL = """
@@ -205,10 +210,11 @@ def _reconnect():
 COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc", "linked_at", "last_alert",
            "live_key_enc", "live_secret_enc", "mode", "auto_trade", "risk_pct", "trade_usd", "max_open",
            "notify_on", "paper_account", "live_account", "buy_dip_pct", "tp_pct", "sl_pct", "trade_sar",
-           "max_loss_sar", "created_at")
+           "max_loss_sar", "created_at", "full_auto", "full_auto_since", "auto_paused_until", "nickname",
+           "blocked_symbols")
 SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3,
                      "notify_on": 1, "buy_dip_pct": 3.0, "tp_pct": 5.0, "sl_pct": 5.0, "trade_sar": 100.0,
-                     "max_loss_sar": 500.0}
+                     "max_loss_sar": 500.0, "full_auto": 0, "auto_paused_until": 0.0, "blocked_symbols": ""}
 
 
 def _row_to_user(row):
@@ -323,7 +329,8 @@ def auto_trade_user_ids():
 
 
 SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open", "notify_on", "buy_dip_pct", "tp_pct",
-            "sl_pct", "trade_sar", "max_loss_sar"}
+            "sl_pct", "trade_sar", "max_loss_sar", "full_auto", "full_auto_since", "auto_paused_until", "nickname",
+            "blocked_symbols"}
 
 
 def signal_sent_recently(telegram_id, key, within):

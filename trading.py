@@ -67,7 +67,7 @@ def _place_stop(ua, symbol, qty, stop):
 
 
 def _entered_text(trade_id, symbol, mode, qty, fill, stop, t1, t2, stop_id):
-    return (f"✅ دخلت في {symbol} ({mode_label(mode)})\n"
+    return (f"✅ تم! دخلت سهم {symbol} ({mode_label(mode)})\n"
             f"الكمية: {fmt_qty(qty)} سهم بسعر {both(fill)}\n"
             f"المبلغ: {both(fill * qty)}\n"
             f"🛑 وقف الخسارة: {both(stop)}{'' if stop_id else ' (يراقبه البوت)'}\n"
@@ -166,14 +166,24 @@ REASONS = {
 }
 
 
-def closed_text(trade, exit_price, realized, reason):
-    result = "ربح ✅" if realized >= 0 else "خسارة 🔻"
+def closed_text(trade, exit_price, realized, reason, balance=None):
+    if realized >= 0:
+        head = f"🎉 مبروك! بعت {trade['symbol']} وربحت {signed_both(realized)}"
+    else:
+        head = f"💪 لا تزعل، بعت {trade['symbol']} بخسارة {signed_both(realized)}، بعوضها إن شاء الله"
     return (
-        f"📕 قفلت صفقة {trade['symbol']} #{trade['id']} ({mode_label(trade['mode'])})\n"
-        f"السبب: {REASONS.get(reason, reason)}\n"
-        f"الدخول: {both(trade['entry_price'])} | الخروج: {both(exit_price)}\n"
-        f"النتيجة: {result} {signed_both(realized)}"
+        f"{head}\n"
+        f"📕 صفقة #{trade['id']} ({mode_label(trade['mode'])}) | السبب: {REASONS.get(reason, reason)}\n"
+        f"الدخول: {both(trade['entry_price'])} | الخروج: {both(exit_price)}"
+        + (f"\n💼 رصيدك الحين: {both(balance)}" if balance is not None else "")
     )
+
+
+def _balance(ua):
+    try:
+        return float(ua.account().equity)
+    except Exception:
+        return None
 
 
 def close_trade(uid, trade_id, reason, notify, qty=None):
@@ -209,7 +219,7 @@ def close_trade(uid, trade_id, reason, notify, qty=None):
             return
         storage.update_trade(trade_id, status="closed", qty=0, exit_price=fill, realized_pnl=realized,
                              closed_at=time.time(), exit_reason=reason, stop_order_id=None)
-        notify(uid, closed_text(trade, fill, realized, reason))
+        notify(uid, closed_text(trade, fill, realized, reason, _balance(ua)))
 
 
 def sell_alert_buttons(trade):
@@ -221,7 +231,7 @@ def sell_alert_buttons(trade):
 def manage_user(uid, notify, notify_buttons):
     """Pending limit entries, stop fills at Alpaca, targets (sell in AUTO / alert in MANUAL), watched stops."""
     user = storage.get_user(uid) or {}
-    auto = bool(user.get("auto_trade"))
+    user_auto = bool(user.get("auto_trade"))
     for trade in storage.pending_entries(uid):
         ua = user_client(uid, trade["mode"])
         if not ua or not trade["entry_order_id"]:
@@ -252,13 +262,21 @@ def manage_user(uid, notify, notify_buttons):
                     realized = float(trade["realized_pnl"] or 0) + (fill - float(trade["entry_price"])) * sold
                     storage.update_trade(trade["id"], status="closed", qty=0, exit_price=fill, realized_pnl=realized,
                                          closed_at=time.time(), exit_reason="stop", stop_order_id=None)
-                    notify(uid, closed_text(trade, fill, realized, "stop"))
+                    notify(uid, closed_text(trade, fill, realized, "stop", _balance(ua)))
                     continue
         if not ua.clock().is_open:
             continue
         price = ua.last_price(trade["symbol"])
         qty = float(trade["qty"])
         entry = float(trade["entry_price"])
+        # Trades the bot opened by itself (AUTO, «ادخل لي فيه تلقائي») are also sold by itself.
+        auto = user_auto or (trade["source"] or "").startswith("auto")
+        t1 = float(trade["target1"])
+        if not trade["t1_hit"] and entry < price < t1 and price >= entry + 0.75 * (t1 - entry) \
+                and not storage.signal_sent_recently(uid, f"near:{trade['id']}", 86400):
+            storage.mark_signal(uid, f"near:{trade['id']}")
+            notify(uid, f"🔥 قربنا نوصل للهدف في {trade['symbol']}! السعر {both(price)} والهدف {both(t1)}\n"
+                        f"الربح الحين: {signed_both((price - entry) * qty)}")
         try:
             if not trade["stop_order_id"] and price <= float(trade["stop"]):
                 close_trade(uid, trade["id"], "stop", notify)          # protection: always
