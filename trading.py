@@ -308,9 +308,9 @@ def edit_trade(uid, trade_id, field, value, notify):
             if value <= float(trade["stop"]):
                 raise TradeError("الهدف لازم يكون فوق وقف الخسارة")
             if field == "target1" and value >= float(trade["target2"]):
-                raise TradeError(f"الهدف الأول لازم يكون تحت الهدف الثاني ({trade['target2']:.2f}$)")
+                raise TradeError(f"الهدف الأول لازم يكون تحت الهدف الثاني ({both(trade['target2'])})")
             if field == "target2" and not trade["t1_hit"] and value <= float(trade["target1"]):
-                raise TradeError(f"الهدف الثاني لازم يكون فوق الهدف الأول ({trade['target1']:.2f}$)")
+                raise TradeError(f"الهدف الثاني لازم يكون فوق الهدف الأول ({both(trade['target1'])})")
             storage.update_trade(trade_id, **{field: value})
         elif field == "qty":
             current = float(trade["qty"])

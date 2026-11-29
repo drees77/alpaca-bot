@@ -13,14 +13,21 @@ def sar(x):
 
 
 def both(x):
-    """'$100.00 (375.00 ر.س)'"""
-    return f"{usd(x)} ({sar(x)})"
+    """USD amount shown in SAR first, dollars small in brackets: '375.00 ر.س ($100.00)'."""
+    return f"{sar(x)} ({usd(x)})"
 
 
 def signed_both(x):
     x = float(x)
     sign = "+" if x >= 0 else "-"
-    return f"{sign}{usd(abs(x))} ({sign}{sar(abs(x))})"
+    return f"{sign}{sar(abs(x))} ({sign}{usd(abs(x))})"
+
+
+def sar_to_usd(x_sar):
+    return float(x_sar) / SAR_RATE
+
+
+SEP = "━━━━━━━━━━━━"
 
 
 def sar_amount(x_sar):
@@ -47,7 +54,7 @@ def verdict(ind, buy_dip_pct):
     dip = (price / ref - 1) * 100 if ref else 0
     down = ind["sma50"] is not None and price < ind["sma50"] and ind["sma20"] < ind["sma50"]
     if down:
-        return RED, f"السهم في اتجاه هابط (تحت متوسط 50 يوم {usd(ind['sma50'])})", buy_price
+        return RED, f"السهم في اتجاه هابط (تحت متوسط 50 يوم {both(ind['sma50'])})", buy_price
     if ind["rsi14"] >= 75:
         return RED, f"متشبع شراء (RSI {ind['rsi14']:.0f})، احتمال تصحيح قوي", buy_price
     if ind["volatility_20d_pct"] > 5:
@@ -100,22 +107,24 @@ def plan_text(p):
     if p["qty"] <= 0:
         return (f"📐 الخطة لـ {p['symbol']}: المبلغ ما يكفي (سعر السهم {both(p['entry'])}). "
                 "زد مبلغ الصفقة من ⚙️ الاعدادات ← المبالغ.")
-    risk_line = f"المخاطرة: {both(p['risk_usd'])}"
+    risk_line = f"⚠️ المخاطرة: {both(p['risk_usd'])}"
     if p.get("risk_pct_of_equity") is not None:
         risk_line += f" = {p['risk_pct_of_equity']}% من محفظتك"
     return (
         f"📐 كم سهم وكم تدخل - {p['symbol']}\n"
-        f"عدد الأسهم: {fmt_qty(p['qty'])} سهم\n"
-        f"المبلغ: {both(p['amount_usd'])}\n"
+        f"🔢 عدد الأسهم: {fmt_qty(p['qty'])} سهم\n"
+        f"💰 المبلغ: {both(p['amount_usd'])}\n"
         f"{risk_line}\n"
-        f"سعر الدخول: {both(p['entry'])}\n"
+        f"{SEP}\n"
+        f"🟦 سعر الدخول: {both(p['entry'])}\n"
         f"🛑 وقف الخسارة: {both(p['stop'])} ({p['stop_pct']:+.1f}%)\n"
         f"🎯 الهدف الأول: {both(p['target1'])} ({p['target1_pct']:+.1f}%)\n"
-        f"🏁 الهدف الثاني: {both(p['target2'])} ({p['target2_pct']:+.1f}%)\n\n"
+        f"🏁 الهدف الثاني: {both(p['target2'])} ({p['target2_pct']:+.1f}%)\n"
+        f"{SEP}\n"
         f"💸 متى تبيع:\n"
-        f"• بيع النص على الهدف الأول {both(p['target1'])} ← ربح {signed_both(p['profit_t1_usd'] / 2)}\n"
-        f"• بيع الباقي على الهدف الثاني {both(p['target2'])} ← ربح {signed_both(p['profit_t2_usd'] / 2)}\n"
-        f"• بيع الكل على وقف الخسارة {both(p['stop'])} ← خسارة {signed_both(p['loss_stop_usd'])}"
+        f"• الهدف الأول {both(p['target1'])}: بيع النص ← ربح {signed_both(p['profit_t1_usd'] / 2)}\n"
+        f"• الهدف الثاني {both(p['target2'])}: بيع الباقي ← ربح {signed_both(p['profit_t2_usd'] / 2)}\n"
+        f"• وقف الخسارة {both(p['stop'])}: بيع الكل ← خسارة {signed_both(p['loss_stop_usd'])}"
     )
 
 

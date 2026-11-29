@@ -96,7 +96,15 @@ USER_MIGRATIONS = [
     ("sl_pct", "DOUBLE PRECISION DEFAULT 5"),
     ("trade_sar", "DOUBLE PRECISION DEFAULT 100"),
     ("max_loss_sar", "DOUBLE PRECISION DEFAULT 500"),
+    ("created_at", "DOUBLE PRECISION"),
 ]
+
+APP_SETTINGS_SQL = """
+CREATE TABLE IF NOT EXISTS app_settings (
+    name TEXT PRIMARY KEY,
+    value TEXT
+)
+"""
 
 SIGNALS_SQL = """
 CREATE TABLE IF NOT EXISTS signals (
@@ -154,6 +162,9 @@ def init():
             print(f"storage: migration {col} failed: {e}")
     _execute(TRADES_PG if _backend == "postgres" else TRADES_SQLITE)
     _execute(SIGNALS_SQL)
+    _execute(APP_SETTINGS_SQL)
+    # Users from before created_at existed: use the time they first linked.
+    _execute("UPDATE users SET created_at = linked_at WHERE created_at IS NULL AND linked_at IS NOT NULL")
     return _backend
 
 
@@ -194,7 +205,7 @@ def _reconnect():
 COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc", "linked_at", "last_alert",
            "live_key_enc", "live_secret_enc", "mode", "auto_trade", "risk_pct", "trade_usd", "max_open",
            "notify_on", "paper_account", "live_account", "buy_dip_pct", "tp_pct", "sl_pct", "trade_sar",
-           "max_loss_sar")
+           "max_loss_sar", "created_at")
 SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3,
                      "notify_on": 1, "buy_dip_pct": 3.0, "tp_pct": 5.0, "sl_pct": 5.0, "trade_sar": 100.0,
                      "max_loss_sar": 500.0}
@@ -216,12 +227,46 @@ def get_user(telegram_id):
 
 
 def touch_user(telegram_id, username, first_name):
+    """Create or refresh the user's row. Returns True when the user is new."""
     if get_user(telegram_id):
         _execute("UPDATE users SET username = ?, first_name = ? WHERE telegram_id = ?",
                  (username, first_name, int(telegram_id)))
-    else:
-        _execute("INSERT INTO users (telegram_id, username, first_name, last_alert) VALUES (?, ?, ?, '')",
-                 (int(telegram_id), username, first_name))
+        return False
+    _execute("INSERT INTO users (telegram_id, username, first_name, last_alert, created_at) VALUES (?, ?, ?, '', ?)",
+             (int(telegram_id), username, first_name, time.time()))
+    return True
+
+
+def all_users():
+    rows = _execute(f"SELECT {', '.join(COLUMNS)} FROM users ORDER BY created_at", fetch=True)
+    return [_row_to_user(r) for r in rows]
+
+
+def pnl_by_user():
+    """{telegram_id: {"realized": float, "wins": n, "losses": n, "open": n}} from the trades table (USD)."""
+    out = {}
+    for tid, status, pnl in _execute("SELECT telegram_id, status, realized_pnl FROM trades", fetch=True):
+        d = out.setdefault(tid, {"realized": 0.0, "wins": 0, "losses": 0, "open": 0})
+        if status == "closed":
+            d["realized"] += float(pnl or 0)
+            d["wins" if float(pnl or 0) > 0 else "losses"] += 1
+        elif status == "open":
+            d["open"] += 1
+            d["realized"] += float(pnl or 0)
+    return out
+
+
+def get_app_setting(name, secret=False):
+    rows = _execute("SELECT value FROM app_settings WHERE name = ?", (name,), fetch=True)
+    if not rows or rows[0][0] is None:
+        return None
+    return decrypt(rows[0][0]) if secret else rows[0][0]
+
+
+def set_app_setting(name, value, secret=False):
+    _execute("DELETE FROM app_settings WHERE name = ?", (name,))
+    if value is not None:
+        _execute("INSERT INTO app_settings (name, value) VALUES (?, ?)", (name, encrypt(value) if secret else value))
 
 
 _KEY_COLS = {"paper": ("api_key_enc", "secret_enc"), "live": ("live_key_enc", "live_secret_enc")}

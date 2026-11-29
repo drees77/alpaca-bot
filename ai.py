@@ -6,8 +6,11 @@ not set, callers fall back to a numeric summary and say that AI is off.
 """
 import json
 import os
+import threading
 
 import anthropic
+
+import storage
 
 MODEL = "claude-opus-5-5"
 
@@ -20,18 +23,58 @@ SYSTEM = (
 )
 
 
-def enabled():
-    return bool((os.environ.get("ANTHROPIC_API_KEY") or "").strip())
-
-
+KEY_SETTING = "anthropic_api_key"
 _client = None
+_client_key = None
+_lock = threading.Lock()
+
+
+def api_key():
+    """ANTHROPIC_API_KEY from Render, or the key the admin saved from inside the bot."""
+    env = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+    if env:
+        return env
+    try:
+        return (storage.get_app_setting(KEY_SETTING, secret=True) or "").strip()
+    except Exception:
+        return ""
+
+
+def enabled():
+    return bool(api_key())
 
 
 def _get_client():
-    global _client
-    if _client is None:
-        _client = anthropic.Anthropic(timeout=120.0, max_retries=2)
-    return _client
+    global _client, _client_key
+    key = api_key()
+    with _lock:
+        if _client is None or key != _client_key:
+            _client = anthropic.Anthropic(api_key=key, timeout=120.0, max_retries=2)
+            _client_key = key
+        return _client
+
+
+def check_key(key):
+    """Raise AIError if Anthropic rejects the key."""
+    try:
+        anthropic.Anthropic(api_key=key, timeout=30.0, max_retries=1).models.retrieve(MODEL)
+    except anthropic.AuthenticationError as e:
+        raise AIError("المفتاح مرفوض من Anthropic") from e
+    except anthropic.PermissionDeniedError as e:
+        raise AIError("المفتاح ما عنده صلاحية على الموديل") from e
+    except anthropic.APIConnectionError as e:
+        raise AIError("ما قدرت أتصل بـ Anthropic") from e
+    except anthropic.APIStatusError as e:
+        raise AIError(f"خطأ من Anthropic ({e.status_code})") from e
+
+
+def save_key(key):
+    check_key(key)
+    storage.set_app_setting(KEY_SETTING, key, secret=True)
+
+
+def remove_key():
+    storage.set_app_setting(KEY_SETTING, None)
 
 
 class AIError(Exception):

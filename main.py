@@ -14,11 +14,12 @@ from flask import Flask
 
 import ai
 import alpaca_service as alp
+import smart
 import storage
 import telegram_bot as tg
 import trading
-from plan import (GREEN, RED, SAR_RATE, VERDICT_LABEL, YELLOW, both, fmt_qty, make_plan, plan_text, sar_amount,
-                  signed_both, verdict, verdict_text)
+from plan import (GREEN, RED, SAR_RATE, SEP, VERDICT_LABEL, YELLOW, both, fmt_qty, make_plan, plan_text,
+                  sar_amount, signed_both, verdict, verdict_text)
 
 app = Flask(__name__)
 
@@ -56,6 +57,19 @@ def notify(uid, text, buttons=None):
         tg.send_message(uid, text, buttons=buttons)
     except Exception as e:
         print(f"notify: user {uid}: {e}")
+
+
+ADMIN_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_TELEGRAM_IDS", ""))}
+print(f"config: admins configured={len(ADMIN_IDS)}")
+
+
+def is_admin(uid):
+    return int(uid) in ADMIN_IDS
+
+
+def notify_admins(text):
+    for a in ADMIN_IDS:
+        notify(a, text)
 
 
 def confirm(ctx, text):
@@ -281,6 +295,9 @@ def _link_step(ctx, state):
     storage.save_keys(ctx.user_id, state["key"], text, mode)
     storage.set_account_number(ctx.user_id, mode, acct.account_number)
     print(f"link: user {ctx.user_id} linked Alpaca {mode} account")
+    if not is_admin(ctx.user_id):
+        notify_admins(f"🔗 {ctx.first_name or '-'} ({'@' + ctx.username if ctx.username else ctx.user_id}) "
+                      f"ربط حساب {mode_name(mode)} {acct.account_number}")
     if had_keys and old_number and old_number != acct.account_number:
         confirm(ctx, f"تم تبديل حساب {mode_name(mode)} من {old_number} إلى {acct.account_number}"
                 + (f"\n{detached} صفقة من الحساب القديم انحفظت في السجل وما عاد البوت يديرها "
@@ -305,9 +322,9 @@ def parse_number(text):
 
 
 EDIT_FIELDS = {
-    "stop": "وقف الخسارة (بالدولار)",
-    "target1": "الهدف الأول (بالدولار)",
-    "target2": "الهدف الثاني (بالدولار)",
+    "stop": "وقف الخسارة (بالريال)",
+    "target1": "الهدف الأول (بالريال)",
+    "target2": "الهدف الثاني (بالريال)",
     "qty": "الكمية الجديدة (عدد أسهم أقل من الحالي)",
 }
 
@@ -325,6 +342,7 @@ def _typed_step(ctx, state):
         if value <= 0:
             ctx.reply("السعر لازم يكون أكبر من صفر.")
             return
+        value = value / SAR_RATE  # the user types the price in SAR
         old = draft_plan(ctx.user_id, sym)
         d = drafts.get((ctx.user_id, sym))
         if not d:
@@ -343,6 +361,8 @@ def _typed_step(ctx, state):
         return
     if kind == "edit":
         field, tid = state["field"], state["trade_id"]
+        if field != "qty":
+            value = value / SAR_RATE  # typed in SAR
         old = storage.get_trade(tid, ctx.user_id)
         try:
             trading.edit_trade(ctx.user_id, tid, field, value, notify)
@@ -355,7 +375,11 @@ def _typed_step(ctx, state):
 
 
 def intercept(ctx):
-    storage.touch_user(ctx.user_id, ctx.username, ctx.first_name)
+    if storage.touch_user(ctx.user_id, ctx.username, ctx.first_name) and not is_admin(ctx.user_id):
+        name = " ".join(x for x in (ctx.first_name, ctx.last_name) if x) or "-"
+        notify_admins(f"🆕 مستخدم جديد سجل في البوت\nالاسم: {name}\n"
+                      f"المعرف: {'@' + ctx.username if ctx.username else '-'}\nTelegram ID: {ctx.user_id}\n"
+                      f"عدد المسجلين الحين: {len(storage.all_users())}")
     state = pending.get(ctx.user_id)
     if not state:
         return False
@@ -366,12 +390,15 @@ def intercept(ctx):
         pending.pop(ctx.user_id, None)
         ctx.reply("تم الإلغاء.")
         return True
-    typed_key = state["kind"] == "link" and (KEY_RE.match(ctx.text.strip()) or SECRET_RE.match(ctx.text.strip()))
+    typed_key = (state["kind"] == "aikey" or
+                 state["kind"] == "link" and (KEY_RE.match(ctx.text.strip()) or SECRET_RE.match(ctx.text.strip())))
     if ctx.text.startswith("/") or (not typed_key and tg.match(ctx.text, ROUTES)):
         pending.pop(ctx.user_id, None)  # pressed another button: leave the flow
         return False
     if state["kind"] == "link":
         _link_step(ctx, state)
+    elif state["kind"] == "aikey":
+        _ai_key_step(ctx)
     else:
         _typed_step(ctx, state)
     return True
@@ -393,7 +420,7 @@ def cmd_start(ctx):
     u = storage.get_user(ctx.user_id) or {}
     mode = u.get("mode") or "paper"
     style = "🤖 البوت يتداول عني (AUTO)" if u.get("auto_trade") else "🔔 نبهني وانا اقرر"
-    ai_line = "🤖 الذكاء الاصطناعي جاهز" if ai.enabled() else "⚠️ الذكاء الاصطناعي يحتاج تفعيل (ANTHROPIC_API_KEY)"
+    ai_line = "🤖 الذكاء الاصطناعي جاهز"
     lines = [f"هلا {ctx.first_name or ''} 👋",
              f"وضعك: {mode_word(mode)}",
              f"نمط التداول: {style}",
@@ -758,7 +785,8 @@ def settings_view(uid):
             f"مبلغ كل صفقة: {float(u['trade_sar']):,.2f} ر.س\n"
             f"اقصى خسارة (AUTO): {float(u['max_loss_sar']):,.2f} ر.س\n"
             f"───────────\n"
-            f"الوضع: {mode_word(u['mode'])} | الإشعارات: {'🔔 شغالة' if u['notify_on'] else '🔕 موقفة'}")
+            f"الوضع: {mode_word(u['mode'])} | الإشعارات: {'🔔 شغالة' if u['notify_on'] else '🔕 موقفة'}\n"
+            f"🤖 محرك التحليل: {engine_name()}")
     buttons = [
         [("📉 نسبة الشراء", "set:buy_dip_pct"), ("📈 نسبة جني الربح", "set:tp_pct")],
         [("🛑 نسبة وقف الخسارة", "set:sl_pct"), ("💰 المبالغ", "amounts")],
@@ -901,19 +929,25 @@ def cb_unlink(ctx, arg):
 
 # ---------- AI helpers ----------
 
-def ai_opinion(ctx, task, data):
-    """A short Claude analysis on top of the real numbers (verdict and plan stay deterministic)."""
-    if not ai.enabled():
-        return ""
-    try:
-        return "\n\n🤖 رأي الذكاء الاصطناعي:\n" + ai.ask(task, data)
-    except ai.AIError as e:
-        print(f"ai: error for user {ctx.user_id}: {e}")
-        return f"\n\n⚠️ تحليل الذكاء الاصطناعي ما اكتمل: {e}"
+def engine_name():
+    return "Claude" if ai.enabled() else "المحلل المدمج"
 
 
-AI_RULES = ("اكتب 3 إلى 6 أسطر بس: ليش الحكم (verdict) منطقي أو وش المخاطر عليه، ووش يراقب المستخدم. "
-            "لا تكتب الخطة ولا تعيد الأرقام كلها (الخطة تنعرض تحت ردك)، ولا تغيّر الحكم.")
+def ai_opinion(ctx, task, data, fallback):
+    """Claude's analysis on top of the real numbers; the built-in analyst when Claude isn't set up or fails.
+    The verdict and the plan stay deterministic either way."""
+    text = None
+    if ai.enabled():
+        try:
+            text = ai.ask(task, data)
+        except ai.AIError as e:
+            print(f"ai: error for user {ctx.user_id}: {e}")
+    return f"\n{SEP}\n🤖 تحليل الذكاء الاصطناعي:\n" + (text or fallback)
+
+
+AI_RULES = ("اكتب 5 إلى 8 أسطر تحليل ذكي: الاتجاه، الزخم، RSI، الحجم، الدعم والمقاومة، والعائد للمخاطرة، "
+            "وليش الحكم (verdict) منطقي ووش المخاطر عليه، واختم بسطر «الخلاصة». أي مبلغ اكتبه بالريال أول "
+            "(الدولار × 3.75) والدولار بين قوسين. لا تعيد الخطة كاملة (تنعرض تحت ردك)، ولا تغيّر الحكم.")
 
 
 def fmt_ind(i):
@@ -926,7 +960,7 @@ def stock_block(uid, ind, equity, market=None):
     v, reason, buy_price = user_verdict(uid, ind)
     entry = ind["close"] if v == GREEN else buy_price if v == YELLOW else ind["close"]
     p = new_draft(uid, ind["symbol"], entry, equity, market or ind["close"])
-    head = f"📈 {ind['symbol']}: {fmt_ind(ind)}\n{verdict_text(v, reason)}"
+    head = f"📈 {ind['symbol']}\n{fmt_ind(ind)}\n{SEP}\n{verdict_text(v, reason)}"
     if v == YELLOW:
         head += f"\n(الخطة تحت على سعر الشراء {both(buy_price)} - أمر محدد)"
     return v, reason, p, head
@@ -962,10 +996,12 @@ def cmd_ai_analysis(ctx):
         tp, sl = float(u["tp_pct"]), float(u["sl_pct"])
         tag = "🔴 بيع (وصل الربح)" if gain >= tp else "🔴 بيع (وصل الوقف)" if gain <= -sl else "🟡 خليها"
         head.append(f"• {p.symbol}: {signed_both(p.unrealized_pl)} ({gain:+.2f}%) ← {tag}")
-    ctx.reply("\n".join(head) + ai_opinion(ctx, "حلل محفظة المستخدم: توزيعها، الكاش، وأي سهم يحتاج قرار الحين. " + AI_RULES,
-                                           {"account": n, "positions": [position_dict(p) for p in positions],
-                                            "user_rules": {"take_profit_pct": u["tp_pct"], "stop_pct": u["sl_pct"]}}),
-              buttons=[[("💸 بيع اسهمي", "sellmenu"), ("🎯 أفضل فرصة", "best:1")]])
+    ctx.reply("\n".join(head) + ai_opinion(
+        ctx, "حلل محفظة المستخدم: توزيعها، الكاش، وأي سهم يحتاج قرار الحين. " + AI_RULES,
+        {"account": n, "positions": [position_dict(p) for p in positions],
+         "user_rules": {"take_profit_pct": u["tp_pct"], "stop_pct": u["sl_pct"]}},
+        smart.portfolio_analysis(n, positions, float(u["tp_pct"]), float(u["sl_pct"]))),
+        buttons=[[("💸 بيع اسهمي", "sellmenu"), ("🎯 أفضل فرصة", "best:1")]])
     for sym, b in bars.items():
         ind = alp.indicators(b)
         if not ind:
@@ -973,8 +1009,9 @@ def cmd_ai_analysis(ctx):
         ind["symbol"] = sym
         v, reason, p, block = stock_block(ctx.user_id, ind, n["equity"])
         opinion = ai_opinion(ctx, f"حلل سهم {sym} للمستخدم. " + AI_RULES,
-                             {"indicators": ind, "verdict": VERDICT_LABEL[v], "reason": reason, "plan": p})
-        ctx.reply(block + opinion + "\n\n" + plan_text(p), buttons=plan_buttons(sym))
+                             {"indicators": ind, "verdict": VERDICT_LABEL[v], "reason": reason, "plan": p},
+                             smart.stock_analysis(ind, v, p))
+        ctx.reply(block + opinion + f"\n{SEP}\n" + plan_text(p), buttons=plan_buttons(sym))
 
 
 def best_opportunities(ctx, n):
@@ -1000,8 +1037,9 @@ def best_opportunities(ctx, n):
     for ind in top:
         v, reason, p, block = stock_block(ctx.user_id, ind, equity)
         opinion = ai_opinion(ctx, f"حلل سهم {ind['symbol']} كفرصة للمستخدم. " + AI_RULES,
-                             {"indicators": ind, "verdict": VERDICT_LABEL[v], "reason": reason, "plan": p})
-        ctx.reply(block + opinion + "\n\n" + plan_text(p), buttons=plan_buttons(ind["symbol"]))
+                             {"indicators": ind, "verdict": VERDICT_LABEL[v], "reason": reason, "plan": p},
+                             smart.stock_analysis(ind, v, p))
+        ctx.reply(block + opinion + f"\n{SEP}\n" + plan_text(p), buttons=plan_buttons(ind["symbol"]))
 
 
 def cmd_best(ctx):
@@ -1064,7 +1102,8 @@ def cb_stock(ctx, sym):
     if price > 0:
         ind["close"] = price
     v, reason, p, block = stock_block(ctx.user_id, ind, float(acct.equity), price)
-    ctx.show(f"({idx + 1}/{len(syms)}) " + block + "\n\n" + plan_text(p),
+    ctx.show(f"({idx + 1}/{len(syms)}) " + block + f"\n{SEP}\n🤖 تحليل الذكاء الاصطناعي:\n"
+             + smart.stock_analysis(ind, v, p) + f"\n{SEP}\n" + plan_text(p),
              [nav] + plan_buttons(sym) + [[("🤖 رأي AI", f"ais:{sym}"), ("📋 كل الأسهم", "stocks")]])
     return None
 
@@ -1074,8 +1113,6 @@ def cb_ai_stock(ctx, sym):
     ua = user_alpaca(ctx)
     if not ua or not is_stock_symbol(sym):
         return None
-    if not ai.enabled():
-        return "⚠️ الذكاء الاصطناعي يحتاج تفعيل (ANTHROPIC_API_KEY في السيرفر). الحكم والخطة فوق من بيانات Alpaca."
     ctx.typing()
     try:
         bars = ua.daily_bars([sym])
@@ -1090,7 +1127,8 @@ def cb_ai_stock(ctx, sym):
     p = draft_plan(ctx.user_id, sym) or user_plan(ctx.user_id, sym, ind["close"], float(acct.equity))
     return f"📈 {sym} - {VERDICT_LABEL[v]}" + ai_opinion(
         ctx, f"حلل سهم {sym} للمستخدم. " + AI_RULES,
-        {"indicators": ind, "verdict": VERDICT_LABEL[v], "reason": reason, "plan": p})
+        {"indicators": ind, "verdict": VERDICT_LABEL[v], "reason": reason, "plan": p},
+        smart.stock_analysis(ind, v, p))
 
 
 # ---------- editing a plan before buying ----------
@@ -1101,11 +1139,11 @@ def cb_draft_entry(ctx, sym):
         return "افتح السهم من جديد (📈) عشان أجهز الخطة."
     market = drafts[(ctx.user_id, sym)].get("market") or p["entry"]
     pending[ctx.user_id] = {"kind": "entry", "symbol": sym, "ts": time.time()}
-    rows = [[(f"{s:+g}% ({market * (1 + s / 100):.2f}$)", f"dev:{sym}:{s}") for s in (-1, -2, -3)],
-            [(f"{s:+g}% ({market * (1 + s / 100):.2f}$)", f"dev:{sym}:{s}") for s in (-5, -7, -10)],
-            [(f"السعر الحالي {market:.2f}$", f"dev:{sym}:0"), ("↩️ إلغاء", "cancel")]]
+    rows = [[(f"{s:+g}% ({market * (1 + s / 100) * SAR_RATE:,.2f} ر.س)", f"dev:{sym}:{s}") for s in (-1, -2, -3)],
+            [(f"{s:+g}% ({market * (1 + s / 100) * SAR_RATE:,.2f} ر.س)", f"dev:{sym}:{s}") for s in (-5, -7, -10)],
+            [(f"السعر الحالي {market * SAR_RATE:,.2f} ر.س", f"dev:{sym}:0"), ("↩️ إلغاء", "cancel")]]
     ctx.reply(f"✏️ تعديل سعر الدخول لـ {sym}\nالحالي في الخطة: {both(p['entry'])}\nالسعر الحين: {both(market)}\n\n"
-              "اختر من الأزرار، أو اكتب السعر الجديد بالدولار:", buttons=rows)
+              "اختر من الأزرار، أو اكتب السعر الجديد بالريال (مثلاً 450):", buttons=rows)
     return None
 
 
@@ -1422,6 +1460,121 @@ def cb_sell_ok(ctx, arg):
     return None
 
 
+# ---------- admin (only ADMIN_TELEGRAM_IDS; everyone else gets the normal "unknown" reply) ----------
+
+def _fmt_day(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d") if ts else "-"
+
+
+def admin_summary():
+    users = storage.all_users()
+    pnl = storage.pnl_by_user()
+    paper = sum(1 for u in users if u["mode"] == "paper")
+    live = sum(1 for u in users if u["mode"] == "live")
+    linked = sum(1 for u in users if u["api_key_enc"] or u["live_key_enc"])
+    auto = sum(1 for u in users if u["auto_trade"])
+    total = sum(d["realized"] for d in pnl.values())
+    week = time.time() - 7 * 86400
+    new_week = sum(1 for u in users if (u["created_at"] or 0) >= week)
+    return (f"👑 لوحة الأدمن\n{SEP}\n"
+            f"👥 المسجلين: {len(users)} (جديد هالأسبوع: {new_week})\n"
+            f"🔗 ربطوا Alpaca: {linked}\n"
+            f"🧪 على Paper: {paper} | 💰 على Live: {live}\n"
+            f"🤖 AUTO: {auto} | 🔔 MANUAL: {len(users) - auto}\n"
+            f"💹 مجموع أرباح/خسائر الكل: {signed_both(total)}\n{SEP}\n"
+            f"🤖 محرك التحليل: {engine_name()}")
+
+
+def admin_buttons():
+    return [[("👥 المستخدمين", "adm:users"), ("💹 الأرباح", "adm:pnl")],
+            [("🔑 مفتاح Claude", "adm:key"), ("🔄 تحديث", "adm:home")]]
+
+
+def cmd_admin(ctx):
+    if not is_admin(ctx.user_id):
+        return cmd_unknown(ctx)
+    ctx.reply(admin_summary(), buttons=admin_buttons())
+    return None
+
+
+def admin_users_text():
+    users = storage.all_users()
+    pnl = storage.pnl_by_user()
+    lines = [f"👥 المستخدمين ({len(users)})"]
+    for i, u in enumerate(users, 1):
+        d = pnl.get(u["telegram_id"], {"realized": 0.0, "wins": 0, "losses": 0, "open": 0})
+        accts = []
+        if u["api_key_enc"]:
+            accts.append(f"Paper {u['paper_account'] or '✅'}")
+        if u["live_key_enc"]:
+            accts.append(f"Live {u['live_account'] or '✅'}")
+        lines.append(f"{SEP}\n{i}) {u['first_name'] or '-'} {'@' + u['username'] if u['username'] else ''}\n"
+                     f"ID: {u['telegram_id']} | سجل: {_fmt_day(u['created_at'])}\n"
+                     f"الوضع: {mode_name(u['mode'])} | {style_of(u)} | {'🔔' if u['notify_on'] else '🔕'}\n"
+                     f"الحسابات: {', '.join(accts) if accts else '❌ ما ربط'}\n"
+                     f"الربح/الخسارة: {signed_both(d['realized'])} | ✅ {d['wins']} 🔻 {d['losses']} | مفتوحة {d['open']}")
+    return "\n".join(lines)
+
+
+def admin_pnl_text():
+    users = {u["telegram_id"]: u for u in storage.all_users()}
+    pnl = storage.pnl_by_user()
+    rows = sorted(pnl.items(), key=lambda kv: kv[1]["realized"], reverse=True)
+    lines = ["💹 الأرباح والخسائر لكل مستخدم"]
+    if not rows:
+        lines.append("ما فيه صفقات لسا.")
+    for tid, d in rows:
+        u = users.get(tid, {})
+        lines.append(f"{'✅' if d['realized'] >= 0 else '🔻'} {u.get('first_name') or tid}: {signed_both(d['realized'])} "
+                     f"({d['wins']} رابحة، {d['losses']} خاسرة)")
+    return "\n".join(lines)
+
+
+def cb_admin(ctx, arg):
+    if not is_admin(ctx.user_id):
+        return None  # silently ignore: nobody else sees admin
+    back = [[("↩️ لوحة الأدمن", "adm:home")]]
+    if arg == "home":
+        ctx.show(admin_summary(), admin_buttons())
+    elif arg == "users":
+        ctx.reply(admin_users_text(), buttons=back)
+    elif arg == "pnl":
+        ctx.show(admin_pnl_text(), back)
+    elif arg == "key":
+        src = "من Render" if (os.environ.get("ANTHROPIC_API_KEY") or "").strip() else (
+            "محفوظ من البوت" if ai.enabled() else "مو محطوط")
+        rows = [[("🔑 حط / غيّر المفتاح", "adm:keyset")]]
+        if ai.enabled() and src == "محفوظ من البوت":
+            rows.append([("🗑️ احذف المفتاح", "adm:keydel")])
+        ctx.show(f"🔑 مفتاح Claude: {src}\nمحرك التحليل الحين: {engine_name()}\n\n"
+                 "المفتاح من console.anthropic.com ← API Keys. بدونه يشتغل المحلل المدمج.", rows + back)
+    elif arg == "keyset":
+        pending[ctx.user_id] = {"kind": "aikey", "ts": time.time()}
+        ctx.reply("الصق مفتاح Claude (يبدأ بـ sk-ant-). بحذف رسالتك بعد ما أقرأها.", buttons=[[("↩️ إلغاء", "cancel")]])
+    elif arg == "keydel":
+        ai.remove_key()
+        confirm(ctx, "تم حذف مفتاح Claude. محرك التحليل الحين: المحلل المدمج")
+    return None
+
+
+def _ai_key_step(ctx):
+    pending.pop(ctx.user_id, None)
+    key = ctx.text.strip()
+    tg.delete_message(ctx.chat_id, ctx.message_id)
+    if not is_admin(ctx.user_id):
+        return
+    if not key.startswith("sk-ant-"):
+        ctx.reply("هذا ما يشبه مفتاح Claude (لازم يبدأ بـ sk-ant-).", buttons=[[("🔁 جرب مرة ثانية", "adm:keyset")]])
+        return
+    try:
+        ai.save_key(key)
+    except ai.AIError as e:
+        ctx.reply(f"❌ ما حفظت المفتاح: {e}", buttons=[[("🔁 جرب مرة ثانية", "adm:keyset")]])
+        return
+    print(f"admin: user {ctx.user_id} saved a Claude key")
+    confirm(ctx, "تم تفعيل Claude ✅ محرك التحليل الحين: Claude")
+
+
 # ---------- routes ----------
 
 def cmd_unknown(ctx):
@@ -1430,6 +1583,7 @@ def cmd_unknown(ctx):
 
 # Order matters: more specific triggers first.
 ROUTES = [
+    ("/admin", lambda ctx: cmd_admin(ctx)),
     ("/start", cmd_start), ("/help", cmd_start), ("/cancel", cmd_cancel),
     ("/ربط", cmd_link), ("/link", cmd_link),
     ("تسجيل جديد", cmd_link), ("ربط", cmd_link),
@@ -1459,6 +1613,7 @@ CALLBACKS = {
     "report": lambda ctx, a: cmd_report(ctx), "pnl": lambda ctx, a: cmd_pnl(ctx), "cxp": cb_cancel_pending,
     "settings": cb_settings, "amounts": cb_amounts, "set": cb_set, "setv": cb_set_value, "seti": cb_set_input,
     "notify": cb_notify, "unlink": cb_unlink,
+    "adm": lambda ctx, a: cb_admin(ctx, a),
 }
 
 COMMANDS = [("start", "القائمة الرئيسية"), ("cancel", "إلغاء")]
