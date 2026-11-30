@@ -12,9 +12,13 @@ sys.stderr.reconfigure(line_buffering=True)
 
 from flask import Flask
 
+import json
+
 import ai
 import alpaca_service as alp
 import chat
+import discipline
+import modes
 import picks
 import sim
 import smart
@@ -124,6 +128,8 @@ def style_of(u):
 
 def keyboard_for(uid):
     u = storage.get_user(uid) or {}
+    if u.get("beginner_on"):
+        return [[BTN_B_BUY], [BTN_B_BAL], [BTN_B_HELP]]
     auto = bool(u.get("auto_trade"))
     mode = u.get("mode") or "paper"
     return [
@@ -134,6 +140,7 @@ def keyboard_for(uid):
         [BTN_REPORT, BTN_TOP3],
         [BTN_SETTINGS, BTN_PNL],
         [BTN_PCT],
+        [BTN_BEGINNER, BTN_BEAST + (" ✅" if u.get("beast_on") else "")],
         ["MANUAL ✅" if not auto else "MANUAL", "AUTO ✅" if auto else "AUTO"],
         [f"الوضع: {'Paper' if mode == 'paper' else 'Live'}", BTN_ACCOUNT],
         [BTN_SIGNUP, BTN_FUND],
@@ -1506,8 +1513,8 @@ def cb_buy_ok(ctx, sym):
     if not p:
         return "افتح السهم من جديد (📈) عشان أجهز الخطة."
     try:
-        trading.open_trade(ctx.user_id, mode_of(ctx.user_id), p, "manual", notify,
-                           market_price=drafts[(ctx.user_id, sym)].get("market"))
+        guarded_open(ctx.user_id, mode_of(ctx.user_id), p, "manual", notify,
+                     market_price=drafts[(ctx.user_id, sym)].get("market"), reason="طلبك اليدوي حسب الخطة")
     except alp.AuthError:
         return keys_rejected(ctx)
     except trading.TradeError as e:
@@ -1854,7 +1861,7 @@ def make_proposal(uid, sym, entry, equity, market, why, conf=None, delay=PROPOSA
     """Prepare an automatic entry the user can edit or stop; it runs by itself after `delay` seconds."""
     new_draft(uid, sym, entry, equity, market)
     drafts[(uid, sym)]["amount_sar"] = capped_amount_sar(uid, equity)
-    proposals[uid] = {"symbol": sym, "due": time.time() + delay, "source": source}
+    proposals[uid] = {"symbol": sym, "due": time.time() + delay, "source": source, "why": why}
     p = draft_plan(uid, sym)
     conf_txt = f"\n🎯 نسبة الثقة: {conf}%" if conf is not None else ""
     mins = max(1, delay // 60)
@@ -1875,9 +1882,12 @@ def execute_proposal(uid):
         return
     mode = mode_of(uid)
     try:
-        trading.open_trade(uid, mode, p, prop["source"], notify, market_price=drafts[(uid, sym)].get("market"))
+        guarded_open(uid, mode, p, prop["source"], notify, market_price=drafts[(uid, sym)].get("market"),
+                     reason=prop.get("why") or "فرصة من سليمان حسب نسبك")
         drafts.pop((uid, sym), None)
     except trading.TradeError as e:
+        if "منعت" in str(e):
+            return  # the gate already told the user why
         if "مقفل" in str(e):
             prop["due"] = time.time() + 60
             proposals[uid] = prop  # wait for the market to open
@@ -1943,6 +1953,12 @@ def protection_check(uid, ua, u, equity):
         notify(uid, f"🛡️ {name}، وقفت التداول التلقائي حماية لراس مالك.\n"
                     f"خسارة الأسبوع {signed_both(week_pnl)} وصلت {week_pct:g}% من رصيدك.\n"
                     "الصفقات المفتوحة يبقى وقفها شغال. لما تبي ترجع شغلني من «🤖 تداول تلقائي كامل».")
+        return False
+    if discipline.losses_in_a_row_today(uid, mode) >= 2:
+        key = f"cb2:{_today()}"
+        if not storage.signal_sent_recently(uid, key, 86400):
+            storage.mark_signal(uid, key)
+            notify(uid, f"🛑 {name}، خسرنا مرتين ورا بعض اليوم، فوقفت التداول لين بكرة. نرتاح ونرجع أقوى 💪")
         return False
     if day_loss >= equity * day_pct / 100:
         storage.set_setting(uid, "auto_paused_until", _midnight_utc_tomorrow())
@@ -2185,11 +2201,12 @@ def morning_once():
             ytxt = f"أمس خسرنا {signed_both(y)}، لا تزعل بنعوضها 💪"
         else:
             ytxt = "أمس ما قفلنا صفقات"
-        plan_line = (f"اليوم ناوي أدخل سهم {pick['ind']['symbol']} (ثقة {pick['confidence']}%)"
-                     if pick and pick["confidence"] >= CONF_MIN else "اليوم للحين ما فيه سهم قوي، بنتابع وأعلمك")
-        notify(uid, f"☀️ صباح الخير {name_of(uid)}!\n{ytxt}\n💼 رصيدك: {both(bal)}\n🔎 {plan_line}\n"
-                    "السوق الأمريكي يفتح الساعة 5:30 مساءً بتوقيتنا (الشتاء).",
-               buttons=[[("🏆 أفضل سهم اليوم", "today:show")]])
+        try:
+            text = morning_news_text(uid, ua)
+        except Exception as e:
+            print(f"morning news: user {uid}: {type(e).__name__}")
+            text = f"☀️ صباح الخير {name_of(uid)}!\n{ytxt}\n💼 رصيدك: {both(bal)}"
+        notify(uid, text, buttons=[[("🏆 أفضل سهم اليوم", "today:show")]])
 
 
 def market_events_once():
@@ -2232,9 +2249,488 @@ def market_events_once():
             pnl = sum(float(t["realized_pnl"] or 0) for t in closed)
             open_n = len(storage.open_trades(uid, u["mode"]))
             mood = "يوم حلو 🎉" if pnl > 0 else "يوم صعب، بكرة أحسن 💪" if pnl < 0 else "يوم هادي"
+            if u.get("beast_on"):
+                br = beast_report_text(uid, u["mode"])
+                if br:
+                    notify(uid, br)
             notify(uid, f"🌙 السوق قفل يا {name_of(uid)}، ملخص اليوم:\n"
                         f"صفقات قفلت: {len(closed)} | النتيجة: {signed_both(pnl)} - {mood}\n"
                         f"صفقات مفتوحة: {open_n}\n💼 رصيدك: {both(_equity(uua)) if uua else '-'}")
+
+
+# ---------- discipline: every entry passes the 5 checks first ----------
+
+def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", ind=None, verdict_value=None):
+    """Discipline gate -> open the trade -> remember why and which pattern (for the trader memory)."""
+    ua = trading.user_client(uid, mode)
+    if not ua:
+        raise trading.TradeError("حسابك مو مربوط لهذا الوضع")
+    equity = _equity(ua)
+    positions = ua.positions()
+    ok, checks = discipline.gate(uid, mode, p, equity, positions, ind=ind, verdict_value=verdict_value,
+                                 source=source, reason=reason or "خطة")
+    if not ok:
+        print(f"gate: user {uid} blocked {p['symbol']} ({source})")
+        notify_fn(uid, f"🚫 ما دخلت {p['symbol']}، ما بدخل غصب:\n" + discipline.gate_text(checks))
+        raise trading.TradeError("الأسئلة الخمسة منعت الصفقة")
+    tid = trading.open_trade(uid, mode, p, source, notify_fn, market_price=market_price)
+    storage.update_trade(tid, reason=(reason or "")[:300],
+                         tags=",".join(discipline.tags_for(ind, source, verdict_value)))
+    return tid
+
+
+# ---------- 🌱 وضع المبتدئين ----------
+
+BTN_BEGINNER = "🌱 وضع المبتدئين"
+BTN_BEAST = "🔥 وضع الوحش"
+BTN_B_BUY = "🛒 وش اشتري اليوم؟"
+BTN_B_BAL = "💰 كم رصيدي؟"
+BTN_B_HELP = "🆘 ساعدني"
+plan_flow = {}      # user id -> {"amount": float}
+beast_offers = {}   # (user id, symbol) -> plan
+
+
+def is_beginner(uid):
+    return bool((storage.get_user(uid) or {}).get("beginner_on"))
+
+
+def beginner_view(uid):
+    on = is_beginner(uid)
+    text = (f"🌱 وضع المبتدئين - {'✅ شغال' if on else '⏸️ طافي'}\n"
+            "ردود قصيرة بالريال بس: وش السهم، أدخل ولا لا، ليه، ووش أسوي. بدون نسب ولا مصطلحات.\n"
+            "القائمة تصير 3 أزرار: وش اشتري اليوم؟ / كم رصيدي؟ / ساعدني"
+            + ("\n⚠️ تشغيله يطفي وضع الوحش" if not on else ""))
+    rows = [[("⏸️ طفّي وضع المبتدئين", "beg:off") if on else ("▶️ شغّل وضع المبتدئين", "beg:on")]]
+    return text, rows
+
+
+def cmd_beginner(ctx):
+    text, rows = beginner_view(ctx.user_id)
+    ctx.reply(text, buttons=rows)
+    return None
+
+
+def cb_beginner(ctx, arg):
+    uid = ctx.user_id
+    name = name_of(uid, ctx)
+    if arg == "on":
+        was_beast = (storage.get_user(uid) or {}).get("beast_on")
+        storage.set_setting(uid, "beginner_on", 1)
+        storage.set_setting(uid, "beast_on", 0)
+        ctx.reply(f"✅ تم يا {name}، شغلت وضع المبتدئين 🌱" + ("\n(وطفيت وضع الوحش)" if was_beast else "")
+                  + "\nاضغط «🛒 وش اشتري اليوم؟» وأقول لك بكلام بسيط.")
+    elif arg == "off":
+        storage.set_setting(uid, "beginner_on", 0)
+        ctx.reply(f"✅ تم يا {name}، طفيت وضع المبتدئين ورجعت لك القائمة الكاملة.")
+    return None
+
+
+def _beginner_stock(ctx, sym, r=None):
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    try:
+        equity = _equity(ua)
+        if r is None:
+            r = mc_for(ctx.user_id, sym, ua.daily_bars([sym]).get(sym) or [], ua.last_price(sym), equity)
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    if not r:
+        ctx.reply(f"ما لقيت بيانات كافية لـ {sym} 🤔")
+        return None
+    v = r["verdict"]
+    if v == GREEN and r["mc"]["p_target1"] < conf_of(ctx.user_id):
+        v = YELLOW
+    _, _, buy_price = user_verdict(ctx.user_id, r["ind"])
+    amount = pct_amount_sar(ctx.user_id, equity)
+    card = modes.beginner_card(name_of(ctx.user_id, ctx), r["symbol"], r["price"], v, r["ind"], amount, buy_price)
+    buttons = None
+    if v == GREEN:
+        stage_mc_draft(ctx.user_id, r, equity)
+        buttons = [[("🛒 اشتريه لي", f"pick:{r['symbol']}")]]
+    ctx.reply(card, buttons=buttons)
+    return None
+
+
+def cmd_b_buy(ctx):
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    try:
+        r = mc_best(ctx.user_id, ua)
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    if not r:
+        return "ما رجعت بيانات الحين، جرب بعد شوي 🙏"
+    return _beginner_stock(ctx, r["symbol"], r)
+
+
+def cmd_b_bal(ctx):
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    try:
+        a = ua.account()
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    day = float(a.equity) - float(a.last_equity)
+    open_n = len(storage.open_trades(ctx.user_id, mode_of(ctx.user_id)))
+    ctx.reply(f"💰 رصيدك يا {name_of(ctx.user_id, ctx)}: {modes.riyals(a.equity)}\n"
+              f"{'🟢 اليوم ربحت' if day >= 0 else '🔴 اليوم خسرت'} {modes.riyals(abs(day))}\n"
+              f"📂 عندك {open_n} صفقة مفتوحة")
+    return None
+
+
+def cmd_b_help(ctx):
+    ctx.reply(f"أبشر يا {name_of(ctx.user_id, ctx)} 🤝 وش تبي؟ أو اكتب لي سؤالك بكلامك.",
+              buttons=[[("🧮 حاسبة الربح", "calc:help"), ("📅 خطة شهرية", "plan:start")],
+                       [("⏸️ طفّي وضع المبتدئين", "beg:off")]])
+    return None
+
+
+def cb_calc(ctx, arg):
+    return "اكتب لي مثلاً: «بشتري بـ 50 في آبل» وأقول لك كم ممكن تربح وكم ممكن تخسر بالريال 👌"
+
+
+_CALC = re.compile(r"(\d+(?:\.\d+)?)\s*(?:ريال|ر\.?س)?\s*(?:في|ب|على|من)?\s")
+
+
+def try_calculator(ctx, norm, sym):
+    words = ("بشتري", "ابي اشتري", "ابغي اشتري", "لو اشتريت", "لو حطيت", "بحط", "ابي احط", "ابغي احط", "اشتري ب")
+    if not sym or not any(w in norm for w in words):
+        return False
+    m = _CALC.search(norm + " ")
+    if not m:
+        return False
+    amount = float(m.group(1))
+    if amount <= 0:
+        return False
+    ua = user_alpaca(ctx)
+    if not ua:
+        return True
+    try:
+        bars = ua.daily_bars([sym]).get(sym) or []
+    except alp.AuthError:
+        keys_rejected(ctx)
+        return True
+    res = modes.calculator(amount, [b.close for b in bars])
+    if not res:
+        ctx.reply(f"ما عندي بيانات كافية لـ {sym} 🤔")
+        return True
+    chat.memory(ctx.user_id)["symbol"] = sym
+    ctx.reply(modes.calculator_text(name_of(ctx.user_id, ctx), sym, amount, res))
+    return True
+
+
+def cb_plan(ctx, arg):
+    uid = ctx.user_id
+    name = name_of(uid, ctx)
+    if arg == "start":
+        ctx.reply(f"📅 خطة شهرية يا {name}: كم تقدر تحط كل شهر؟",
+                  buttons=[[("100 ريال", "plan:amt:100"), ("250 ريال", "plan:amt:250"), ("500 ريال", "plan:amt:500")],
+                           [("1000 ريال", "plan:amt:1000"), ("2000 ريال", "plan:amt:2000")]])
+    elif arg.startswith("amt:"):
+        amount = float(arg.split(":")[1])
+        plan_flow[uid] = {"amount": amount}
+        ctx.reply(modes.plan_options_text(name, amount),
+                  buttons=[[("🛡️ آمنة", "plan:risk:safe"), ("⚖️ متوازنة (أنصحك)", "plan:risk:balanced")],
+                           [("🔥 جريئة", "plan:risk:bold")]])
+    elif arg.startswith("risk:"):
+        risk = arg.split(":")[1]
+        amount = (plan_flow.pop(uid, None) or {}).get("amount")
+        if not amount or risk not in modes.PLAN_RISK:
+            return cb_plan(ctx, "start")
+        storage.set_setting(uid, "plan_amount_sar", amount)
+        storage.set_setting(uid, "plan_risk", risk)
+        storage.set_setting(uid, "plan_since", time.time())
+        label, lo, hi, loss = modes.plan_ranges(amount, risk)
+        ctx.reply(f"✅ تم يا {name}! خطتك: {amount:,.0f} ريال كل شهر - {label}\n"
+                  f"المتوقع {lo}-{hi} ريال بالشهر، وممكن تخسر لين {loss} ريال في شهر سيء. ما فيه ربح أكيد.\n"
+                  "كل شهر أرسل لك تقرير. توقفها بكلمة «وقف الخطة».\n"
+                  "(الإيداع نفسه تسويه أنت من Alpaca، أنا ما أسحب فلوس)")
+    elif arg == "stop":
+        return stop_plan(ctx)
+    return None
+
+
+def stop_plan(ctx):
+    u = storage.get_user(ctx.user_id) or {}
+    if not u.get("plan_risk"):
+        ctx.reply("ما عندك خطة شهرية شغالة 👍")
+        return None
+    storage.set_setting(ctx.user_id, "plan_amount_sar", None)
+    storage.set_setting(ctx.user_id, "plan_risk", None)
+    ctx.reply(f"✅ تم يا {name_of(ctx.user_id, ctx)}، وقفت الخطة الشهرية.")
+    return None
+
+
+def monthly_plan_once():
+    riyadh = datetime.now(__import__("zoneinfo").ZoneInfo("Asia/Riyadh"))
+    key = f"planreport:{riyadh.strftime('%Y-%m')}"
+    if riyadh.day != 1 or riyadh.hour != 10 or storage.get_app_setting(key):
+        return
+    storage.set_app_setting(key, "1")
+    for u in storage.all_users():
+        if not u.get("plan_risk") or not u.get("plan_amount_sar"):
+            continue
+        uid = u["telegram_id"]
+        month = storage.closed_trades(uid, u["mode"], since=time.time() - 31 * 86400)
+        pnl = sum(float(t["realized_pnl"] or 0) for t in month)
+        ua = trading.user_client(uid, u["mode"])
+        label, lo, hi, _ = modes.plan_ranges(float(u["plan_amount_sar"]), u["plan_risk"])
+        notify(uid, f"📅 تقرير خطتك الشهرية يا {name_of(uid)} ({label})\n"
+                    f"{'🟢 ربحت' if pnl >= 0 else '🔴 خسرت'} الشهر اللي فات {modes.riyals(abs(pnl))} "
+                    f"(المتوقع كان {lo}-{hi} ريال)\n"
+                    f"💼 رصيدك: {modes.riyals(_equity(ua)) if ua else '-'}\n"
+                    f"لا تنسى تحط {float(u['plan_amount_sar']):,.0f} ريال هالشهر من Alpaca 👌 (توقفها بـ «وقف الخطة»)")
+
+
+# ---------- 🔥 وضع الوحش ----------
+
+def beast_view(uid):
+    u = storage.get_user(uid)
+    on = bool(u["beast_on"])
+    amt = float(u["beast_amount_sar"] or 500)
+    bt = storage.get_app_setting("bt:beast:::")
+    try:
+        bt_line = discipline.backtest_text(json.loads(bt)) if bt else "🧪 أجرب الاستراتيجية على سنين من البيانات أول ما تشغله"
+    except ValueError:
+        bt_line = ""
+    text = (f"🔥 وضع الوحش - {'✅ شغال' if on else '⏸️ طافي'} ({'AUTO' if u['auto_trade'] else 'MANUAL'})\n{SEP}\n"
+            "• كل صباح أدور 2-3 أسهم تتحرك بقوة اليوم، بحجم عالي وأخبار\n"
+            f"• أدخل بـ {amt:,.0f} ريال (وما أتعدى 20% من رصيدك في صفقة)\n"
+            "• هدف 5-10% بنفس اليوم وأبيع أول ما يوصل، ووقف 3% أبيع فوراً\n"
+            "• 3 صفقات باليوم بالكثير، ولو خسرنا مرتين نوقف باقي اليوم\n"
+            "• AUTO: أدخل وأطلع لحالي. MANUAL: أسألك قبل كل صفقة\n"
+            f"{bt_line}" + ("\n⚠️ تشغيله يطفي وضع المبتدئين" if not on else ""))
+    rows = [[("⏸️ طفّي وضع الوحش", "beast:off") if on else ("🔥 شغّل وضع الوحش", "beast:ask")]]
+    rows.append([(f"{a} ريال" + (" ✅" if a == amt else ""), f"beastamt:{a}") for a in (250, 500, 1000, 2000)])
+    return text, rows
+
+
+def cmd_beast(ctx):
+    text, rows = beast_view(ctx.user_id)
+    ctx.reply(text, buttons=rows)
+    ua = trading.user_client(ctx.user_id, mode_of(ctx.user_id))
+    if ua and not storage.get_app_setting("bt:beast:::"):
+        threading.Thread(target=lambda: _safe(discipline.cached_backtest, ua, "beast"), daemon=True).start()
+    return None
+
+
+def cb_beast(ctx, arg):
+    uid = ctx.user_id
+    name = name_of(uid, ctx)
+    if arg == "ask":
+        ctx.reply("⚠️ وضع الوحش خطره أعلى، ممكن تخسر 100 في يوم، موافق؟",
+                  buttons=[[("✅ نعم", "beast:yes"), ("❌ لا", "beast:no")]])
+    elif arg == "no":
+        ctx.reply(f"تمام يا {name}، ما شغلته 👍")
+    elif arg == "yes":
+        if not storage.has_keys(uid, mode_of(uid)):
+            ctx.reply(not_linked_text(mode_of(uid)))
+            return None
+        was_beg = (storage.get_user(uid) or {}).get("beginner_on")
+        storage.set_setting(uid, "beast_on", 1)
+        storage.set_setting(uid, "beginner_on", 0)
+        print(f"beast: user {uid} ON")
+        ctx.reply(f"🔥 يلا يا {name}! شغلت وضع الوحش" + (" (وطفيت وضع المبتدئين)" if was_beg else "")
+                  + "\nأول ما يتحرك سهم بقوة أعلمك. لا تتهور، الوقف 3% دايم شغال.")
+    elif arg == "off":
+        storage.set_setting(uid, "beast_on", 0)
+        ctx.reply(f"✅ تم يا {name}، طفيت وضع الوحش.")
+    return None
+
+
+def cb_beast_amount(ctx, arg):
+    try:
+        v = float(arg)
+    except ValueError:
+        return None
+    before = float(storage.get_user(ctx.user_id)["beast_amount_sar"] or 500)
+    storage.set_setting(ctx.user_id, "beast_amount_sar", v)
+    confirm(ctx, f"تم تغيير مبلغ صفقة الوحش من {before:,.0f} ريال إلى {v:,.0f} ريال")
+    return None
+
+
+def _trades_today(uid, mode):
+    start = time.time() - time.time() % 86400
+    return [t for t in storage.closed_trades(uid, mode, since=start) + storage.open_trades(uid, mode)
+            if (t["opened_at"] or 0) >= start]
+
+
+def beast_user(uid):
+    u = storage.get_user(uid)
+    if not u or not u["beast_on"]:
+        return
+    mode = u["mode"]
+    ua = trading.user_client(uid, mode)
+    if not ua or not ua.clock().is_open:
+        return
+    count, losses = modes.beast_today(_trades_today(uid, mode))
+    if losses >= modes.BEAST_MAX_LOSSES:
+        key = f"beaststop:{_today()}"
+        if not storage.signal_sent_recently(uid, key, 86400):
+            storage.mark_signal(uid, key)
+            notify(uid, f"🛑 وقفنا اليوم يا {name_of(uid)}، خسرنا مرتين. بكرة نرجع أقوى 💪")
+        return
+    if count >= modes.BEAST_MAX_TRADES:
+        return
+    equity = _equity(ua)
+    cb = discipline.circuit_breaker(uid, mode, equity)
+    if cb:
+        return
+    busy = {p.symbol for p in ua.positions()} | {t["symbol"] for t in storage.open_trades(uid, mode)}
+    for cand in modes.beast_scan(ua, exclude=busy | _blocked_today(u)):
+        sym = cand["symbol"]
+        key = f"beast:{sym}:{_today()}"
+        if storage.signal_sent_recently(uid, key, 86400):
+            continue
+        storage.mark_signal(uid, key)
+        mood_key, mood = discipline.news_mood(ua.news(sym, 5))
+        price = ua.last_price(sym) or cand["price"]
+        p = modes.beast_plan(sym, price, cand["ind"], equity, float(u["beast_amount_sar"] or 500))
+        if p["qty"] <= 0:
+            continue
+        reason = f"يطير اليوم {cand['change_pct']:+.1f}% بحجم {cand['vol']:.1f}× المعتاد، {mood}"
+        amount_txt = modes.riyals(p["amount_usd"])
+        if u["auto_trade"]:
+            notify(uid, f"🔥 فرصة وحش في {sym}! {reason}\nداخل بـ {amount_txt}، الهدف +{p['tp_pct']:g}% والوقف 3%")
+            try:
+                guarded_open(uid, mode, p, "auto-beast", notify, market_price=price, reason=reason, ind=cand["ind"])
+            except trading.TradeError as e:
+                print(f"beast: user {uid} {sym}: {e}")
+        else:
+            beast_offers[(uid, sym)] = {"plan": p, "price": price, "reason": reason, "ind": cand["ind"]}
+            notify(uid, f"🔥 لقيت فرصة في {sym}، ادخل بـ {amount_txt}؟\n{reason}\n"
+                        f"🎯 أبيع على {modes.riyals(p['target1'])} للسهم | 🛑 الوقف {modes.riyals(p['stop'])}",
+                   buttons=[[("✅ موافق", f"bgo:{sym}"), ("❌ لا", f"bno:{sym}")]])
+        return
+
+
+def cb_beast_go(ctx, sym):
+    offer = beast_offers.pop((ctx.user_id, sym), None)
+    if not offer:
+        return "الفرصة راحت أو انتهت ⏳"
+    try:
+        guarded_open(ctx.user_id, mode_of(ctx.user_id), offer["plan"], "auto-beast", notify,
+                     market_price=offer["price"], reason=offer["reason"], ind=offer["ind"])
+    except trading.TradeError as e:
+        return f"❌ ما دخلت: {e}"
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    return None
+
+
+def cb_beast_no(ctx, sym):
+    beast_offers.pop((ctx.user_id, sym), None)
+    return "تمام، تركناها 👍"
+
+
+def beast_eod_once():
+    """Beast trades are same-day: sell what's left 10 minutes before the close."""
+    for uid in sorted({t["telegram_id"] for t in storage.open_trades() if "beast" in (t["source"] or "")}):
+        mode = mode_of(uid)
+        ua = trading.user_client(uid, mode)
+        if not ua:
+            continue
+        try:
+            c = ua.clock()
+            if not c.is_open or (c.next_close - c.timestamp).total_seconds() > 600:
+                continue
+        except Exception:
+            continue
+        for t in storage.open_trades(uid):
+            if "beast" in (t["source"] or ""):
+                try:
+                    trading.close_trade(uid, t["id"], "eod", notify)
+                except trading.TradeError as e:
+                    print(f"beast eod: {t['id']}: {e}")
+
+
+def beast_report_text(uid, mode):
+    start = time.time() - time.time() % 86400
+    month_start = time.time() - 31 * 86400
+    today = [t for t in storage.closed_trades(uid, mode, since=start) if "beast" in (t["source"] or "")]
+    month = [t for t in storage.closed_trades(uid, mode, since=month_start) if "beast" in (t["source"] or "")]
+    if not today:
+        return None
+    wins = sum(1 for t in today if float(t["realized_pnl"] or 0) > 0)
+    net = sum(float(t["realized_pnl"] or 0) for t in today)
+    net_m = sum(float(t["realized_pnl"] or 0) for t in month)
+    sign = lambda x: ("+" if x >= 0 else "-") + modes.riyals(abs(x))  # noqa: E731
+    return (f"🔥 تقرير الوحش اليوم: دخلنا {len(today)}، ربحنا {wins}، خسرنا {len(today) - wins}\n"
+            f"صافي ربح اليوم {sign(net)} | صافي ربح الشهر {sign(net_m)}")
+
+
+# ---------- weekly review (Friday) and morning news (9:00 KSA) ----------
+
+def weekly_review_once():
+    riyadh = datetime.now(__import__("zoneinfo").ZoneInfo("Asia/Riyadh"))
+    key = f"weekly:{riyadh.date()}"
+    if riyadh.weekday() != 4 or riyadh.hour != 17 or storage.get_app_setting(key):
+        return
+    storage.set_app_setting(key, "1")
+    for uid in storage.linked_user_ids():
+        u = storage.get_user(uid)
+        best, lessons = discipline.weekly_review(uid, u["mode"])
+        if not best:
+            continue
+        lines = [f"📝 مراجعة الأسبوع يا {name_of(uid)}:"]
+        if lessons:
+            lines.append(f"هذي {len(lessons)} غلطات سويتها هالأسبوع:")
+            lines += [f"{i}) {m}" for i, m in enumerate(lessons, 1)]
+        else:
+            lines.append("ما لقيت غلطات واضحة هالأسبوع 👏")
+        bp = float(best["realized_pnl"] or 0)
+        lines.append(f"🏆 أفضل صفقة: {best['symbol']} {'+' if bp >= 0 else '-'}{modes.riyals(abs(bp))}")
+        lines.append("حفظت الغلطات عندي وبمنعك منها، لا تكررها 💪")
+        notify(uid, "\n".join(lines))
+
+
+def morning_news_text(uid, ua):
+    """4 lines: greeting + balance, the market, the top headline, a stock to watch."""
+    name = name_of(uid)
+    bal = modes.riyals(_equity(ua))
+    y = _yesterday_pnl(uid, mode_of(uid))
+    ytxt = f" | أمس {'+' if y >= 0 else '-'}{modes.riyals(abs(y))}" if y else ""
+    spy = ua.daily_bars(["SPY"]).get("SPY") or []
+    mkt = (float(spy[-1].close) / float(spy[-2].close) - 1) * 100 if len(spy) > 1 else 0
+    mood = "طالع 🟢" if mkt > 0.3 else "نازل 🔴" if mkt < -0.3 else "هادي ⚪"
+    head = ua.news_general(1)
+    worst, worst_chg = None, 0
+    for sym, b in ua.daily_bars(alp.MARKET).items():
+        if len(b) > 1:
+            chg = (float(b[-1].close) / float(b[-2].close) - 1) * 100
+            if chg < worst_chg:
+                worst, worst_chg = sym, chg
+    return (f"☀️ صباح الخير {name}! رصيدك {bal}{ytxt}\n"
+            f"📊 السوق أمس {mood} ({mkt:+.1f}%)\n"
+            f"📰 أهم خبر: {head[0]['headline'][:120] if head else 'ما فيه خبر كبير'}\n"
+            f"⚠️ انتبه من: {f'{worst} نزل {worst_chg:.1f}%' if worst else 'ما فيه سهم نازل بقوة'}")
+
+
+# ---------- valuation-style check (vs. its own price history, not company fundamentals) ----------
+
+def price_vs_average_text(ctx, sym):
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    try:
+        bars = ua.daily_bars([sym], days=300).get(sym) or []
+        price = ua.last_price(sym)
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    if len(bars) < 120 or not price:
+        ctx.reply(f"ما عندي تاريخ كافي لـ {sym} 🤔")
+        return None
+    closes = [float(b.close) for b in bars][-200:]
+    avg = sum(closes) / len(closes)
+    diff = (price / avg - 1) * 100
+    word = "غالي شوي" if diff > 8 else "رخيص شوي" if diff < -8 else "في سعره المعتاد"
+    ctx.reply(f"{sym} الحين {modes.riyals(price)}، ومتوسط سعره آخر {len(closes)} يوم {modes.riyals(avg)}.\n"
+              f"يعني {word} مقارنة بسعره ({diff:+.0f}%).\n"
+              "⚠️ هذا مقارنة بسعره بس، مو تقييم لأرباح الشركة (ما عندي بيانات أرباح).")
+    return None
 
 
 # ---------- admin (only ADMIN_TELEGRAM_IDS; everyone else gets the normal "unknown" reply) ----------
@@ -2454,8 +2950,8 @@ def _buy_for_me(ctx, sym, mem):
                   buttons=[[("⚙️ إعدادات نسبي", "pct"), (f"📈 {r['symbol']}", f"stk:{r['symbol']}")]])
         return None
     p = stage_mc_draft(ctx.user_id, r, equity)
-    ctx.reply(f"تم يا {name} 💪 لقيت {r['symbol']} بنسبة نجاح {r['mc']['p_target1']}% (فوق ثقتك {conf:g}%).\n"
-              f"بدخل لك {fmt_qty(p['qty'])} سهم بـ {both(p['amount_usd'])}، وأبيع لحالي على الأهداف والوقف.")
+    ctx.reply(f"لقيت {r['symbol']} يا {name} 💪 بنسبة نجاح {r['mc']['p_target1']}% (فوق ثقتك {conf:g}%).\n"
+              f"المبلغ {both(p['amount_usd'])}. أشيك على قواعد الانضباط وأدخل لك، وأبيع لحالي على الأهداف والوقف.")
     return cb_pick(ctx, r["symbol"])
 
 
@@ -2488,6 +2984,42 @@ def chat_reply(ctx):
     intents = chat.detect(norm)
     setting = chat.detect_setting(norm)
     greet = f"هلا {name} 👋 " if "greeting" in intents else ""
+    beginner = is_beginner(uid)
+    if try_calculator(ctx, norm, sym or (mem["symbol"] if "فيه" in norm else None)):
+        return None
+    if "وقف الخطه" in norm or "الغ الخطه" in norm:
+        return stop_plan(ctx)
+    if "خطه" in norm and ("شهري" in norm or "شهر" in norm):
+        return cb_plan(ctx, "start")
+    if sym and any(w in norm for w in ("غالي", "رخيص", "قيمته", "قيمتها", "سعره الحقيقي")):
+        return price_vs_average_text(ctx, sym)
+    if any(w in norm for w in ("غلطاتي", "اخطايي", "اخطاي", "وش غلطت")):
+        lessons = discipline.saved_lessons(uid)
+        ctx.reply("📝 غلطاتك اللي حفظتها:\n" + "\n".join(f"• {m}" for m in lessons) if lessons
+                  else f"ما عندي غلطات محفوظة لك للحين يا {name} 👍 أراجع صفقاتك كل جمعة.")
+        return None
+    if any(w in norm for w in ("باكتست", "جربتها", "اختبرتها", "جربت الاستراتيجيه")):
+        ua_bt = trading.user_client(uid, mode_of(uid))
+        if not ua_bt:
+            return clarify(ctx)
+        ctx.reply("⏳ أجربها على بيانات سنين، أرسل لك النتيجة أول ما تخلص...")
+        u_bt = storage.get_user(uid)
+        kw = {} if "وحش" in norm else {"buy_dip_pct": float(u_bt["buy_dip_pct"]), "tp_pct": float(u_bt["tp_pct"]),
+                                       "sl_pct": float(u_bt["sl_pct"])}
+        strategy = "beast" if "وحش" in norm else "dip"
+
+        def run_bt():
+            try:
+                notify(uid, discipline.backtest_text(discipline.cached_backtest(ua_bt, strategy, **kw)))
+            except Exception as e:
+                print(f"backtest: user {uid}: {type(e).__name__}: {e}")
+                notify(uid, "ما قدرت أجرب الاستراتيجية الحين، جرب بعد شوي 🙏")
+        threading.Thread(target=run_bt, daemon=True).start()
+        return None
+    if "وضع الوحش" in norm or norm in ("الوحش", "وحش"):
+        return cmd_beast(ctx)
+    if "وضع المبتدي" in norm:
+        return cmd_beginner(ctx)
     if "stop_auto" in intents:
         u = storage.get_user(uid)
         storage.set_setting(uid, "full_auto", 0)
@@ -2536,10 +3068,12 @@ def chat_reply(ctx):
         if not target:
             ctx.reply(f"أي سهم تقصد يا {name}؟ قول لي اسمه وأحسب لك كم تشتري 👌")
             return None
-        return _stock_chat(ctx, target, greet)
+        return _beginner_stock(ctx, target) if beginner else _stock_chat(ctx, target, greet)
     if "best" in intents:
-        return cmd_best(ctx)
+        return cmd_b_buy(ctx) if beginner else cmd_best(ctx)
     if sym or ("opinion" in intents and mem["symbol"]):
+        if beginner:
+            return _beginner_stock(ctx, sym or mem["symbol"])
         return _stock_chat(ctx, sym or mem["symbol"], greet)
     if "balance" in intents:
         return cmd_fund(ctx)
@@ -2626,6 +3160,9 @@ def run_tool(ctx, name, args):
 
 # Order matters: more specific triggers first.
 BUTTON_ROUTES = [
+    (BTN_B_BUY, lambda ctx: cmd_b_buy(ctx)), (BTN_B_BAL, lambda ctx: cmd_b_bal(ctx)),
+    (BTN_B_HELP, lambda ctx: cmd_b_help(ctx)), (BTN_BEGINNER, lambda ctx: cmd_beginner(ctx)),
+    (BTN_BEAST, lambda ctx: cmd_beast(ctx)),
     (BTN_FULL_AUTO, lambda ctx: cmd_full_auto(ctx)), (BTN_TODAY, lambda ctx: cmd_today(ctx)),
     (BTN_DIP, lambda ctx: cmd_dip(ctx)), (BTN_PCT, cmd_pct),
     (BTN_SIGNUP, lambda ctx: cmd_signup(ctx)), (BTN_FUND, lambda ctx: cmd_fund(ctx)),
@@ -2671,6 +3208,10 @@ CALLBACKS = {
     "fa": cb_full_auto, "pgo": cb_prop_go, "pskip": cb_prop_skip, "pno": cb_prop_no,
     "today": cb_today, "pick": cb_pick, "nick": lambda ctx, a: cb_nick(ctx, a),
     "pct": lambda ctx, a: cmd_pct(ctx), "ask": cb_ask, "dipmenu": lambda ctx, a: cmd_dip(ctx),
+    "beg": lambda ctx, a: cb_beginner(ctx, a), "beast": lambda ctx, a: cb_beast(ctx, a),
+    "beastamt": lambda ctx, a: cb_beast_amount(ctx, a), "bgo": lambda ctx, a: cb_beast_go(ctx, a),
+    "bno": lambda ctx, a: cb_beast_no(ctx, a), "calc": lambda ctx, a: cb_calc(ctx, a),
+    "plan": lambda ctx, a: cb_plan(ctx, a),
 }
 
 COMMANDS = [("start", "القائمة الرئيسية"), ("cancel", "إلغاء")]
@@ -2728,6 +3269,10 @@ def check_alerts_once():
 
 def manage_trades_once():
     run_proposals_once()
+    try:
+        beast_eod_once()
+    except Exception as e:
+        print(f"beast eod: {type(e).__name__}: {e}")
     users = sorted({t["telegram_id"] for t in storage.open_trades() + storage.pending_entries()})
     for uid in users:
         try:
@@ -2781,6 +3326,9 @@ def signals_user(uid):
         if v == GREEN:
             greens.append((ind, reason))
 
+    if u.get("beast_on"):
+        beast_user(uid)
+        return
     if u["full_auto"]:
         full_auto_user(uid)
         return
@@ -2805,7 +3353,7 @@ def signals_user(uid):
                 continue
             print(f"auto: user {uid} entering {ind['symbol']} x{p['qty']} ({mode})")
             notify(uid, f"🟢 حان وقت الشراء - {ind['symbol']} (AUTO)\nليش: {reason}")
-            trading.open_trade(uid, mode, p, "auto", notify, market_price=price)
+            guarded_open(uid, mode, p, "auto", notify, market_price=price, reason=reason, ind=ind, verdict_value=GREEN)
             return
         return
 
@@ -2878,11 +3426,12 @@ def signals_once():
 
 
 def background_loop():
-    last = {"alerts": 0, "manage": 0, "signals": 0, "deposits": 0, "dips": 0, "morning": 0, "market": 0}
+    last = {"alerts": 0, "manage": 0, "signals": 0, "deposits": 0, "dips": 0, "morning": 0, "market": 0, "weekly": 0, "planreport": 0}
     jobs = [("manage", MANAGE_EVERY, manage_trades_once), ("alerts", ALERT_EVERY, check_alerts_once),
             ("signals", SIGNAL_EVERY, signals_once), ("deposits", 600, deposits_once),
             ("dips", SIGNAL_EVERY, dip_alerts_once), ("morning", 60, morning_once),
-            ("market", 60, market_events_once)]
+            ("market", 60, market_events_once), ("weekly", 60, weekly_review_once),
+            ("planreport", 60, monthly_plan_once)]
     while True:
         now = time.time()
         for name, every, fn in jobs:

@@ -51,6 +51,15 @@ class UserAlpaca:
         self.data = StockHistoricalDataClient(api_key, secret)
         self._keys = (api_key, secret)
 
+    def news_general(self, limit=3):
+        """Latest market headlines (all symbols)."""
+        try:
+            res = NewsClient(*self._keys).get_news(NewsRequest(limit=limit))
+            items = getattr(res, "data", {}).get("news", []) if hasattr(res, "data") else []
+            return [{"headline": getattr(n, "headline", "")} for n in items]
+        except Exception:
+            return []
+
     def news(self, symbol, limit=3):
         """Latest headlines for one symbol from Alpaca's news feed ([] if unavailable)."""
         try:

@@ -107,7 +107,16 @@ USER_MIGRATIONS = [
     ("week_stop_pct", "DOUBLE PRECISION DEFAULT 10"),
     ("t2_pct", "DOUBLE PRECISION DEFAULT 6"),
     ("conf_min", "DOUBLE PRECISION DEFAULT 70"),
+    ("beginner_on", "INTEGER DEFAULT 0"),
+    ("beast_on", "INTEGER DEFAULT 0"),
+    ("beast_amount_sar", "DOUBLE PRECISION DEFAULT 500"),
+    ("plan_amount_sar", "DOUBLE PRECISION"),
+    ("plan_risk", "TEXT"),
+    ("plan_since", "DOUBLE PRECISION"),
 ]
+
+# Trade columns added later (why the trade was taken, its pattern) - for the trade plan and trader memory.
+TRADE_MIGRATIONS = [("reason", "TEXT"), ("tags", "TEXT")]
 
 APP_SETTINGS_SQL = """
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -171,6 +180,14 @@ def init():
         except Exception as e:
             print(f"storage: migration {col} failed: {e}")
     _execute(TRADES_PG if _backend == "postgres" else TRADES_SQLITE)
+    for col, decl in TRADE_MIGRATIONS:
+        try:
+            if _backend == "postgres":
+                _execute(f"ALTER TABLE trades ADD COLUMN IF NOT EXISTS {col} {decl}")
+            elif col not in _sqlite_columns("trades"):
+                _execute(f"ALTER TABLE trades ADD COLUMN {col} {decl}")
+        except Exception as e:
+            print(f"storage: trades migration {col} failed: {e}")
     _execute(SIGNALS_SQL)
     _execute(APP_SETTINGS_SQL)
     # Users from before created_at existed: use the time they first linked.
@@ -216,11 +233,13 @@ COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc",
            "live_key_enc", "live_secret_enc", "mode", "auto_trade", "risk_pct", "trade_usd", "max_open",
            "notify_on", "paper_account", "live_account", "buy_dip_pct", "tp_pct", "sl_pct", "trade_sar",
            "max_loss_sar", "created_at", "full_auto", "full_auto_since", "auto_paused_until", "nickname",
-           "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min")
+           "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min", "beginner_on",
+           "beast_on", "beast_amount_sar", "plan_amount_sar", "plan_risk", "plan_since")
 SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3,
                      "notify_on": 1, "buy_dip_pct": 3.0, "tp_pct": 5.0, "sl_pct": 5.0, "trade_sar": 100.0,
                      "max_loss_sar": 500.0, "full_auto": 0, "auto_paused_until": 0.0, "blocked_symbols": "",
-                     "trade_pct": 5.0, "day_stop_pct": 2.0, "week_stop_pct": 10.0, "t2_pct": 6.0, "conf_min": 70.0}
+                     "trade_pct": 5.0, "day_stop_pct": 2.0, "week_stop_pct": 10.0, "t2_pct": 6.0, "conf_min": 70.0,
+                     "beginner_on": 0, "beast_on": 0, "beast_amount_sar": 500.0}
 
 
 def _row_to_user(row):
@@ -336,7 +355,8 @@ def auto_trade_user_ids():
 
 SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open", "notify_on", "buy_dip_pct", "tp_pct",
             "sl_pct", "trade_sar", "max_loss_sar", "full_auto", "full_auto_since", "auto_paused_until", "nickname",
-            "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min"}
+            "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min", "beginner_on",
+            "beast_on", "beast_amount_sar", "plan_amount_sar", "plan_risk", "plan_since"}
 
 
 def signal_sent_recently(telegram_id, key, within):
@@ -396,7 +416,7 @@ def set_setting(telegram_id, name, value):
 
 TRADE_COLS = ("id", "telegram_id", "mode", "symbol", "qty", "entry_price", "stop", "target1", "target2", "t1_hit",
               "status", "source", "entry_order_id", "stop_order_id", "opened_at", "closed_at", "exit_price",
-              "realized_pnl", "exit_reason")
+              "realized_pnl", "exit_reason", "reason", "tags")
 
 
 def _trade(row):

@@ -71,9 +71,9 @@ def _entered_text(trade_id, symbol, mode, qty, fill, stop, t1, t2, stop_id):
             f"الكمية: {fmt_qty(qty)} سهم بسعر {both(fill)}\n"
             f"المبلغ: {both(fill * qty)}\n"
             f"🛑 وقف الخسارة: {both(stop)}{'' if stop_id else ' (يراقبه البوت)'}\n"
-            f"🎯 الهدف الأول: {both(t1)} (بيع النص)\n"
-            f"🏁 الهدف الثاني: {both(t2)} (بيع الباقي)\n"
-            f"رقم الصفقة: #{trade_id}")
+            + (f"🎯 الهدف: {both(t1)} (أبيع الكل أول ما يوصل)\n" if abs(t1 - t2) < 0.005 else
+               f"🎯 الهدف الأول: {both(t1)} (بيع النص)\n🏁 الهدف الثاني: {both(t2)} (بيع الباقي)\n")
+            + f"رقم الصفقة: #{trade_id}")
 
 
 def open_trade(uid, mode, p, source, notify, market_price=None):
@@ -99,7 +99,8 @@ def open_trade(uid, mode, p, source, notify, market_price=None):
            f"{'سعر الدخول المحدد' if use_limit else 'السعر التقريبي'}: {both(p['entry'])}\n"
            f"المبلغ: {both(p['amount_usd'])}\n"
            f"🛑 وقف الخسارة: {both(p['stop'])}\n"
-           f"🎯 الهدف الأول: {both(p['target1'])} | 🏁 الهدف الثاني: {both(p['target2'])}")
+           + (f"🎯 الهدف: {both(p['target1'])}" if abs(p["target1"] - p["target2"]) < 0.005 else
+              f"🎯 الهدف الأول: {both(p['target1'])} | 🏁 الهدف الثاني: {both(p['target2'])}"))
 
     trade_id = storage.create_trade(uid, mode, p["symbol"], p["qty"], p["stop"], p["target1"], p["target2"], source)
     try:
@@ -163,10 +164,16 @@ REASONS = {
     "target1": "🎯 وصل الهدف الأول",
     "target2": "🏁 وصل الهدف الثاني",
     "manual": "✋ بيع يدوي منك",
+    "eod": "⏰ قفلناها قبل نهاية اليوم",
 }
 
 
 def closed_text(trade, exit_price, realized, reason, balance=None):
+    if "beast" in (trade.get("source") or ""):
+        riyal = f"{abs(realized) * 3.75:,.0f} ريال"
+        head = (f"🔥 وحش! ربحنا {riyal} من {trade['symbol']} وطلعنا" if realized >= 0 else
+                f"😤 اليوم مو يومنا، خسرنا {riyal} في {trade['symbol']}. بكرة نعوض، لا تتهور 💪")
+        return head + (f"\n💼 رصيدك الحين: {both(balance)}" if balance is not None else "")
     if realized >= 0:
         head = f"🎉 مبروك! بعت {trade['symbol']} وربحت {signed_both(realized)}"
     else:
