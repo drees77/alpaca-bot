@@ -26,7 +26,7 @@ def normalize(text):
     for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ٱ", "ا"), ("ة", "ه"), ("ى", "ي"), ("ؤ", "و"), ("ئ", "ي")):
         t = t.replace(a, b)
     t = _KEEP.sub(" ", t)
-    t = re.sub(r"(.)\1{2,}", r"\1", t)      # تسلااااا -> تسلا
+    t = re.sub(r"([^\d])\1{2,}", r"\1", t)  # تسلااااا -> تسلا (letters only: 2000 stays 2000)
     t = re.sub(r"([اوي])\1+", r"\1", t)      # هلاا -> هلا
     return re.sub(r"\s+", " ", t).strip()
 
@@ -86,6 +86,10 @@ INTENTS = [
     ("trades", ["صفقاتي", "وش صفقاتي", "الصفقات", "صفقه مفتوحه"]),
     ("opinion", ["وش رايك", "رايك", "تنصحني", "يستاهل", "ينفع", "وش وضع", "كيف وضع", "وشلون", "اخباره",
                  "وش تشوف", "حلو؟", "زين؟"]),
+    ("buy_or_wait", ["اشتري الحين ولا", "ادخل الحين ولا", "ولا انتظر", "انتظر ولا", "اشتري ولا انتظر",
+                     "ادخل ولا انتظر", "الحين ولا بعدين"]),
+    ("news", ["اخبار", "خبر", "ليش نزل", "ليش طلع", "ليش طاح", "وش صاير", "وش السالفه", "ليه نزل", "ليه طلع"]),
+    ("forecast", ["توقع", "تتوقع", "بكره كيف", "وش بيصير", "بيطلع ولا", "بينزل ولا"]),
     ("how_are_you", ["كيف حالك", "كيفك", "شلونك", "وش اخبارك", "علومك", "كيف الحال", "شخبارك"]),
     ("what_do", ["وش تسوي", "وش قاعد تسوي", "وش تقدر تسوي", "وش شغلك"]),
     ("bored", ["ملل", "طفشان", "زهقان", "طفش", "مليت"]),
@@ -140,7 +144,28 @@ _memory = {}
 
 
 def memory(uid):
-    return _memory.setdefault(uid, {"symbol": None, "history": deque(maxlen=12), "ts": time.time()})
+    return _memory.setdefault(uid, {"symbol": None, "history": deque(maxlen=12), "ts": time.time(),
+                                    "topic": None, "topic_ts": 0, "plan_amount": None, "calc": None})
+
+
+def set_topic(uid, topic, **extra):
+    m = memory(uid)
+    m["topic"], m["topic_ts"] = topic, time.time()
+    m.update(extra)
+
+
+def topic_of(uid, within=1800):
+    m = memory(uid)
+    return m["topic"] if m["topic"] and time.time() - m["topic_ts"] < within else None
+
+
+# Words that only make sense as a follow-up on the last topic (more / less / how much then).
+FOLLOW_UP = ("تزيد", "ازيد", "زياده", "اكثر", "اكبر", "ارفع", "ضاعف", "كم بيصير", "كم يصير", "زود", "ازود",
+             "اقل", "انقص", "انزل", "حطيت", "المبلغ", "المبالغ", "انقص")
+
+
+def is_follow_up(norm):
+    return any(w in norm for w in FOLLOW_UP)
 
 
 # ---------- Claude with tools ----------

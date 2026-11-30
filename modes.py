@@ -34,8 +34,11 @@ SIMPLE_REASON = {
 }
 
 
-def tomorrow_guess(ind):
-    """(up?, one reason). An expectation from the last days' direction, not a promise."""
+def tomorrow_guess(ind, news_a=None):
+    """(up?, one reason). Strong news from the last 24h leads; otherwise the last days' direction."""
+    top = (news_a or {}).get("top")
+    if top and top["direction"] != 0:
+        return top["direction"] > 0, f"لأنها {top['arabic']}"
     up = ind["ret_5d_pct"] > 0 and ind["close"] >= ind["sma20"] and ind["rsi14"] < 70
     if up:
         return True, "لأنه ماشي طالع هالأسبوع"
@@ -44,17 +47,17 @@ def tomorrow_guess(ind):
     return False, "لأنه ضعيف هالأيام"
 
 
-def beginner_card(name, sym, price_usd, v, ind, amount_sar, buy_price_usd):
+def beginner_card(name, sym, price_usd, v, ind, amount_sar, buy_price_usd, news_a=None):
     emoji = {GREEN: "ادخل 🟢", YELLOW: "انتظر 🟡", RED: "لا تدخل 🔴"}[v]
     action = {GREEN: f"اشتري بـ {round_amount_sar(amount_sar):,} ريال بس",
               YELLOW: f"انتظر لين يصير سعره {riyals(buy_price_usd)}، وأنا أنبهك",
               RED: "لا تشتري، خل فلوسك معك"}[v]
-    up, why = tomorrow_guess(ind)
+    up, why = tomorrow_guess(ind, news_a)
     return (f"{sym} - سعره {riyals(price_usd)}\n"
             f"{emoji}\n"
             f"ليه؟ {SIMPLE_REASON[v]}\n"
             f"وش أسوي؟ {action}\n"
-            f"{'بكرة متوقع يرتفع 🟢' if up else 'بكرة متوقع ينزل 🔴'} {why}")
+            f"{'بكرة متوقع يرتفع 🟢' if up else 'بكرة متوقع ينزل 🔴'} {why} (توقع مو أكيد)")
 
 
 def calculator(amount_sar, closes):
@@ -71,13 +74,15 @@ def calculator(amount_sar, closes):
     return r(day_up), r(week_up), r(day_down)
 
 
-def calculator_text(name, sym, amount_sar, res):
+def calculator_text(name, sym, amount_sar, res, news_line=None, has_news=False):
     up1, up5, down1 = res
-    return (f"لو حطيت {amount_sar:,.0f} ريال في {sym} يا {name}:\n"
+    return (f"لو حطيت {amount_sar:,.0f} ريال في {sym}:\n"
+            + (f"{news_line}\n" if news_line else "") +
             f"🟢 بكرة ممكن تربح {up1} ريال\n"
             f"🟢 بعد أسبوع ممكن تربح {up5} ريال\n"
             f"🔴 ولو نزل تخسر {down1} ريال بس تقريباً\n"
-            "(هذا حسب حركته العادية، مو وعد أكيد)")
+            + ("(هذا توقع من الأخبار والحركة، مو وعد أكيد)" if has_news else
+               "(هذا توقع من الحركة بس، مو وعد أكيد)"))
 
 
 PLAN_RISK = {  # expected monthly result per 500 riyals (range) and the possible loss

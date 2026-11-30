@@ -60,14 +60,19 @@ class UserAlpaca:
         except Exception:
             return []
 
-    def news(self, symbol, limit=3):
-        """Latest headlines for one symbol from Alpaca's news feed ([] if unavailable)."""
+    def news(self, symbol, limit=3, hours=None):
+        """Latest headlines for one symbol from Alpaca's news feed ([] if unavailable).
+        hours=24 keeps only the last 24 hours."""
         try:
             client = NewsClient(*self._keys)
-            res = client.get_news(NewsRequest(symbols=symbol, limit=limit))
+            kw = {"symbols": symbol, "limit": limit}
+            if hours:
+                kw["start"] = datetime.now(timezone.utc) - timedelta(hours=hours)
+            res = client.get_news(NewsRequest(**kw))
             items = getattr(res, "data", {}).get("news", []) if hasattr(res, "data") else []
-            return [{"headline": getattr(n, "headline", ""), "created_at": str(getattr(n, "created_at", ""))[:10]}
-                    for n in items]
+            return [{"id": str(getattr(n, "id", "")), "headline": getattr(n, "headline", ""),
+                     "summary": (getattr(n, "summary", "") or "")[:400],
+                     "created_at": str(getattr(n, "created_at", ""))[:16]} for n in items]
         except Exception:
             return []
 

@@ -13,14 +13,14 @@ def sar(x):
 
 
 def both(x):
-    """USD amount shown in SAR first, dollars small in brackets: '375.00 ر.س ($100.00)'."""
-    return f"{sar(x)} ({usd(x)})"
+    """A USD amount shown in riyals only: '375.00 ر.س' (no dollars anywhere in the bot)."""
+    return sar(x)
 
 
 def signed_both(x):
     x = float(x)
     sign = "+" if x >= 0 else "-"
-    return f"{sign}{sar(abs(x))} ({sign}{usd(abs(x))})"
+    return f"{sign}{sar(abs(x))}"
 
 
 def sar_to_usd(x_sar):
@@ -31,8 +31,8 @@ SEP = "━━━━━━━━━━━━"
 
 
 def sar_amount(x_sar):
-    """Show an amount the user set in SAR: '100.00 ر.س ($26.67)'."""
-    return f"{float(x_sar):,.2f} ر.س (${float(x_sar) / SAR_RATE:,.2f})"
+    """An amount the user set in SAR: '100.00 ر.س'."""
+    return f"{float(x_sar):,.2f} ر.س"
 
 
 def fmt_qty(q):
