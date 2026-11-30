@@ -14,7 +14,9 @@ from flask import Flask
 
 import ai
 import alpaca_service as alp
+import chat
 import picks
+import sim
 import smart
 import storage
 import telegram_bot as tg
@@ -92,6 +94,7 @@ BTN_TOP3 = "🏆 افضل 3 فرص"
 BTN_SETTINGS = "⚙️ الاعدادات"
 BTN_PNL = "📒 سجل الارباح"
 BTN_ACCOUNT = "👤 حسابي"
+BTN_PCT = "⚙️ إعدادات نسبي"
 BTN_SIGNUP = "🌐 التسجيل في Alpaca"
 BTN_FUND = "💰 شحن الرصيد"
 BTN_LINK = "🔗 ربط حساب Alpaca"
@@ -130,6 +133,7 @@ def keyboard_for(uid):
         [BTN_SELL, BTN_PORTFOLIO],
         [BTN_REPORT, BTN_TOP3],
         [BTN_SETTINGS, BTN_PNL],
+        [BTN_PCT],
         ["MANUAL ✅" if not auto else "MANUAL", "AUTO ✅" if auto else "AUTO"],
         [f"الوضع: {'Paper' if mode == 'paper' else 'Live'}", BTN_ACCOUNT],
         [BTN_SIGNUP, BTN_FUND],
@@ -170,8 +174,15 @@ def account_numbers(acct):
             "day_change": round(equity - float(acct.last_equity), 2)}
 
 
+def t2_of(u, entry):
+    """Target 2 from the user's own «هدف ثاني» %, or twice target 1 if that is not above target 1."""
+    t1, t2 = float(u["tp_pct"]), float(u.get("t2_pct") or 0)
+    return round(entry * (1 + (t2 if t2 > t1 else 2 * t1) / 100), 4)
+
+
 def user_plan(uid, symbol, entry, equity=None, **overrides):
     u = storage.get_user(uid)
+    overrides.setdefault("target2", t2_of(u, entry))
     return make_plan(symbol, entry, float(u["trade_sar"]), float(u["sl_pct"]), float(u["tp_pct"]),
                      equity=equity, **overrides)
 
@@ -191,8 +202,9 @@ def draft_plan(uid, sym):
         return None
     u = storage.get_user(uid)
     amount = d.get("amount_sar") or float(u["trade_sar"])
-    return make_plan(sym, d["entry"], amount, float(u["sl_pct"]), float(u["tp_pct"]), equity=d.get("equity"),
-                     **d["overrides"])
+    ov = dict(d["overrides"])
+    ov.setdefault("target2", t2_of(u, d["entry"]))
+    return make_plan(sym, d["entry"], amount, float(u["sl_pct"]), float(u["tp_pct"]), equity=d.get("equity"), **ov)
 
 
 def new_draft(uid, sym, entry, equity, market):
@@ -890,25 +902,70 @@ def cb_settings(ctx, arg):
 
 
 PRESETS = {
+    "trade_pct": [1, 2, 3, 5, 10, 15, 20],
+    "day_stop_pct": [1, 2, 3, 5, 7, 10],
+    "week_stop_pct": [5, 7, 10, 15, 20],
+    "t2_pct": [4, 6, 8, 10, 12, 15],
+    "conf_min": [60, 65, 70, 75, 80, 85, 90],
     "buy_dip_pct": [1, 2, 3, 5, 7, 10],
     "tp_pct": [2, 3, 5, 8, 10, 15],
     "sl_pct": [2, 3, 5, 7, 10, 15],
     "trade_sar": [100, 250, 500, 1000, 2500, 5000],
     "max_loss_sar": [100, 250, 500, 1000, 2000, 5000],
 }
-SETTING_NAMES = {"buy_dip_pct": "نسبة الشراء (لو السعر نزل)", "tp_pct": "نسبة جني الربح",
+SETTING_NAMES = {"trade_pct": "نسبة الدخول", "day_stop_pct": "الوقف اليومي", "week_stop_pct": "الوقف الأسبوعي",
+                 "t2_pct": "الهدف الثاني", "conf_min": "الثقة",
+                 "buy_dip_pct": "نسبة الشراء (لو السعر نزل)", "tp_pct": "نسبة جني الربح",
                  "sl_pct": "نسبة وقف الخسارة", "trade_sar": "مبلغ كل صفقة", "max_loss_sar": "اقصى خسارة (AUTO)"}
-SETTING_LIMITS = {"buy_dip_pct": (0.1, 50), "tp_pct": (0.1, 100), "sl_pct": (0.1, 50),
+SETTING_LIMITS = {"trade_pct": (1, 20), "day_stop_pct": (1, 10), "week_stop_pct": (5, 20), "t2_pct": (0.2, 100),
+                  "conf_min": (60, 90),
+                  "buy_dip_pct": (0.1, 50), "tp_pct": (0.1, 100), "sl_pct": (0.1, 50),
                   "trade_sar": (10, 10_000_000), "max_loss_sar": (10, 10_000_000)}
 
 
 def setting_shown(field, v):
     v = float(v)
+    if field in ("trade_pct", "conf_min"):
+        return f"{v:g}%"
+    if field in ("day_stop_pct", "week_stop_pct"):
+        return f"-{v:g}%"
+    if field == "t2_pct":
+        return f"+{v:g}%"
     if field == "buy_dip_pct" or field == "sl_pct":
         return f"-{v:g}%"
     if field == "tp_pct":
         return f"+{v:g}%"
     return sar_amount(v)
+
+
+PCT_FIELDS = ("trade_pct", "day_stop_pct", "week_stop_pct", "tp_pct", "t2_pct", "sl_pct", "conf_min")
+
+
+def pct_view(uid):
+    u = storage.get_user(uid)
+    text = (f"⚙️ إعدادات نسبي (لك أنت بس)\n{SEP}\n"
+            f"💰 الدخول: {float(u['trade_pct']):g}% من رصيدك في كل صفقة\n"
+            f"🛑 الوقف اليومي: لو خسرت {float(u['day_stop_pct']):g}% في يوم، يوقف لين بكرة\n"
+            f"🛡️ الوقف الأسبوعي: لو خسرت {float(u['week_stop_pct']):g}% في أسبوع، يوقف كلياً\n"
+            f"🎯 الهدف الأول: +{float(u['tp_pct']):g}%\n"
+            f"🏁 الهدف الثاني: +{float(u['t2_pct']):g}%\n"
+            f"⛔ وقف الخسارة للصفقة: -{float(u['sl_pct']):g}%\n"
+            f"🎲 الثقة: ما أشتري إلا إذا نسبة النجاح فوق {float(u['conf_min']):g}%\n{SEP}\n"
+            "تقدر تغيرها من الأزرار، أو تكتب لي مثل: «خلي نسبتي 2% بس» أو «الثقة 80%».")
+    rows = [[("💰 الدخول", "set:trade_pct"), ("🎲 الثقة", "set:conf_min")],
+            [("🛑 الوقف اليومي", "set:day_stop_pct"), ("🛡️ الوقف الأسبوعي", "set:week_stop_pct")],
+            [("🎯 الهدف الأول", "set:tp_pct"), ("🏁 الهدف الثاني", "set:t2_pct")],
+            [("⛔ وقف الخسارة", "set:sl_pct")]]
+    return text, rows
+
+
+def cmd_pct(ctx):
+    text, rows = pct_view(ctx.user_id)
+    if ctx.callback:
+        ctx.show(text, rows)
+    else:
+        ctx.reply(text, buttons=rows)
+    return None
 
 
 def cb_amounts(ctx, arg):
@@ -925,22 +982,30 @@ def cb_set(ctx, field):
         return None
     rows = [[(setting_shown(field, v), f"setv:{field}:{v}") for v in PRESETS[field][i:i + 3]]
             for i in range(0, len(PRESETS[field]), 3)]
-    rows.append([("✏️ اكتب رقم ثاني", f"seti:{field}"), ("↩️ رجوع", "settings")])
+    rows.append([("✏️ اكتب رقم ثاني", f"seti:{field}"), ("↩️ رجوع", "pct" if field in PCT_FIELDS else "settings")])
     u = storage.get_user(ctx.user_id)
     ctx.show(f"{SETTING_NAMES[field]}\nالحالي: {setting_shown(field, u[field])}\nاختر:", rows)
     return None
 
 
-def apply_setting(ctx, field, v):
+def apply_setting(ctx, field, v, show=True):
     lo, hi = SETTING_LIMITS[field]
     if not lo <= v <= hi:
-        ctx.reply(f"القيمة لازم تكون بين {lo:g} و {hi:g}.")
-        return
-    before = storage.get_user(ctx.user_id)[field]
+        ctx.reply(f"يا {name_of(ctx.user_id, ctx)}، {SETTING_NAMES[field]} لازم تكون بين {lo:g}% و {hi:g}%. "
+                  "قول لي رقم بينهم 👌")
+        return False
+    u = storage.get_user(ctx.user_id)
+    if field == "t2_pct" and v <= float(u["tp_pct"]):
+        ctx.reply(f"الهدف الثاني لازم يكون أكبر من الهدف الأول (+{float(u['tp_pct']):g}%).")
+        return False
+    before = u[field]
     storage.set_setting(ctx.user_id, field, v)
-    show_settings(ctx)
+    _mc_cache.clear()
+    if show:
+        cmd_pct(ctx) if field in PCT_FIELDS else show_settings(ctx)
     if float(before) != float(v):
         confirm(ctx, f"تم تغيير {SETTING_NAMES[field]} من {setting_shown(field, before)} إلى {setting_shown(field, v)}")
+    return True
 
 
 def cb_set_value(ctx, arg):
@@ -1121,8 +1186,103 @@ def best_opportunities(ctx, n):
         ctx.reply(block + opinion + f"\n{SEP}\n" + plan_text(p), buttons=plan_buttons(ind["symbol"]))
 
 
+_mc_cache = {}  # user id -> (time, result)
+
+
+def mc_for(uid, sym, bars, price, equity):
+    """Plan with the user's percentages + 10,000-path simulation for one stock."""
+    ind = alp.indicators(bars)
+    if not ind:
+        return None
+    ind["symbol"] = sym
+    if price and price > 0:
+        ind["close"] = price
+    v, reason, _ = user_verdict(uid, ind)
+    p = user_plan(uid, sym, ind["close"], equity)
+    p = make_plan(sym, ind["close"], pct_amount_sar(uid, equity), 0, 0, equity=equity,
+                  stop=p["stop"], target1=p["target1"], target2=p["target2"])
+    mc = sim.simulate([b.close for b in bars], p["entry"], p["stop"], p["target1"], p["target2"])
+    if not mc:
+        return None
+    return {"symbol": sym, "price": ind["close"], "ind": ind, "verdict": v, "reason": reason, "plan": p, "mc": mc}
+
+
+def mc_best(uid, ua, exclude=(), ttl=900):
+    """Best US stock today by the simulated chance of reaching target 1 before the stop (cached 15 min)."""
+    key = (uid, tuple(sorted(exclude)))
+    hit = _mc_cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    equity = _equity(ua)
+    best = None
+    for sym, b in ua.daily_bars(alp.MARKET).items():
+        if sym in exclude or len(b) < 30:
+            continue
+        r = mc_for(uid, sym, b, 0, equity)
+        if not r or r["verdict"] == RED:
+            continue
+        if not best or r["mc"]["p_target1"] > best["mc"]["p_target1"]:
+            best = r
+    if best:
+        try:
+            live = ua.last_price(best["symbol"])
+            if live > 0:
+                best = mc_for(uid, best["symbol"], ua.daily_bars([best["symbol"]])[best["symbol"]], live, equity) or best
+        except Exception:
+            pass
+    _mc_cache[key] = (time.time(), best)
+    return best
+
+
+def mc_lines(r, conf):
+    mc = r["mc"]
+    if r.get("verdict") == RED:
+        return (f"🎲 نسبة النجاح (محاكاة 10,000 مسار): {mc['p_target1']}% بس ⚠️ الاتجاه سلبي، "
+                "فما أعتمد عليها وما أدخل فيه")
+    ok = mc["p_target1"] >= conf
+    return (f"🎲 نسبة النجاح (محاكاة 10,000 مسار): {mc['p_target1']}% "
+            f"{'✅ فوق' if ok else '⚠️ تحت'} ثقتك {conf:g}%\n"
+            f"   يوصل الهدف الثاني: {mc['p_target2']}% | يضرب الوقف: {mc['p_stop']}% (خلال {mc['horizon_days']} أيام تداول)")
+
+
+def stage_mc_draft(uid, r, equity):
+    """Make the plan from a simulation result editable/buyable with the usual plan buttons."""
+    p = r["plan"]
+    new_draft(uid, r["symbol"], p["entry"], equity, r["price"])
+    d = drafts[(uid, r["symbol"])]
+    d["amount_sar"] = pct_amount_sar(uid, equity)
+    return draft_plan(uid, r["symbol"])
+
+
 def cmd_best(ctx):
-    return best_opportunities(ctx, 1)
+    """«🎯 أفضل فرصة AI»: one stock for today with entry, targets, stop and the simulated success rate."""
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    ctx.reply(f"⏳ {BOT_NAME} يفحص {len(alp.MARKET)} سهم ويسوي محاكاة 10,000 مسار لكل واحد...")
+    ctx.typing()
+    try:
+        r = mc_best(ctx.user_id, ua)
+        equity = _equity(ua)
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    if not r:
+        return "ما رجعت بيانات من Alpaca الحين، جرب بعد شوي."
+    conf = conf_of(ctx.user_id)
+    p = stage_mc_draft(ctx.user_id, r, equity)
+    head = (f"🎯 أفضل فرصة AI اليوم: {r['symbol']}\n💵 سعره الحين: {both(r['price'])}\n{SEP}\n"
+            f"{verdict_text(r['verdict'], r['reason'])}\n{mc_lines(r, conf)}")
+    if r["mc"]["p_target1"] < conf:
+        ctx.reply(head + f"\n{SEP}\n😐 لا تدخل اليوم: أفضل نسبة لقيتها أقل من ثقتك {conf:g}%.\n"
+                  "⚠️ النسبة تقدير من حركة السهم الحقيقية، مو ضمان.",
+                  buttons=[[("⚙️ إعدادات نسبي", "pct"), (f"📈 {r['symbol']}", f"stk:{r['symbol']}")]])
+        return None
+    opinion = ai_opinion(ctx, f"قيّم سهم {r['symbol']} كأفضل فرصة اليوم للمستخدم. " + AI_RULES,
+                         {"indicators": r["ind"], "verdict": VERDICT_LABEL[r["verdict"]], "simulation": r["mc"],
+                          "plan": p}, smart.stock_analysis(r["ind"], r["verdict"], p))
+    ctx.reply(head + opinion + f"\n{SEP}\n" + plan_text(p) + "\n⚠️ النسبة تقدير من حركة السهم الحقيقية، مو ضمان.",
+              buttons=[[("🤖 ادخل لي فيه تلقائي", f"pick:{r['symbol']}")]] + plan_buttons(r["symbol"]))
+    return None
 
 
 def cmd_top3(ctx):
@@ -1130,7 +1290,7 @@ def cmd_top3(ctx):
 
 
 def cb_best(ctx, arg):
-    return best_opportunities(ctx, 3 if arg == "3" else 1)
+    return best_opportunities(ctx, 3) if arg == "3" else cmd_best(ctx)
 
 
 def stock_list(uid):
@@ -1588,9 +1748,11 @@ def full_auto_view(uid):
              f"أنا {BOT_NAME} 👋 لما تشغلني، أنا أختار السهم، وأقرر متى أشتري ومتى أبيع وكم أدخل.",
              "أنت ما تسوي شي، بس يوصلك: دخلت سهم كذا، ربحت كذا ر.س، ورصيدك الحين كذا ر.س.", SEP,
              "🛡️ حماية فلوسك:",
-             f"• ما أدخل بأكثر من {MAX_TRADE_PCT:g}% من رصيدك في صفقة وحدة",
-             f"• لو خسرت {DAY_LOSS_PCT:g}% في يوم، أوقف لين بكرة",
-             f"• لو خسرت {WEEK_LOSS_PCT:g}% في أسبوع، أوقف كلياً حماية لراس مالك",
+             f"• أدخل بـ {float(u['trade_pct']):g}% من رصيدك في الصفقة (نسبة الدخول حقتك)",
+             f"• ما أشتري إلا إذا نسبة النجاح من محاكاة 10,000 فوق ثقتك {float(u['conf_min']):g}%",
+             f"• لو خسرت {float(u['day_stop_pct']):g}% في يوم، أوقف لين بكرة",
+             f"• لو خسرت {float(u['week_stop_pct']):g}% في أسبوع، أوقف كلياً حماية لراس مالك",
+             "• أبيع لحالي على الهدف الأول والثاني ووقف الخسارة، وتقدر توقفني بكلمة «وقف التداول»",
              "• أول أسبوع تجريبي على Paper، وما أحول لـ Live من نفسي أبداً"]
     if on and since and mode == "paper" and week_left > 0:
         lines.append(f"⏳ باقي على نهاية الأسبوع التجريبي: {int(week_left // 86400)} يوم")
@@ -1606,6 +1768,7 @@ def full_auto_view(uid):
     rows.append([("💵 المبلغ", "set:trade_sar"), ("📉 نسبة الدخول", "set:buy_dip_pct")])
     rows.append([("🛑 الوقف", "set:sl_pct"), ("📈 الربح", "set:tp_pct")])
     rows.append([("📂 صفقاتي", "trades"), ("🏆 أفضل سهم اليوم", "today:show")])
+    rows.append([("⚙️ إعدادات نسبي", "pct")])
     return "\n".join(lines), rows
 
 
@@ -1669,12 +1832,22 @@ def _equity(ua):
         return 0.0
 
 
+def conf_of(uid):
+    return float((storage.get_user(uid) or {}).get("conf_min") or CONF_MIN)
+
+
 def capped_amount_sar(uid, equity):
+    """Full auto: the user's «نسبة الدخول» of the balance. Otherwise the fixed amount from settings."""
     u = storage.get_user(uid)
-    amount = float(u["trade_sar"])
     if u["full_auto"] and equity:
-        amount = min(amount, equity * MAX_TRADE_PCT / 100 * SAR_RATE)
-    return amount
+        return equity * float(u["trade_pct"]) / 100 * SAR_RATE
+    return float(u["trade_sar"])
+
+
+def pct_amount_sar(uid, equity):
+    """Amount from «نسبة الدخول» (used by أفضل فرصة AI and سليمان)."""
+    u = storage.get_user(uid)
+    return equity * float(u["trade_pct"]) / 100 * SAR_RATE if equity else float(u["trade_sar"])
 
 
 def make_proposal(uid, sym, entry, equity, market, why, conf=None, delay=PROPOSAL_DELAY, source="auto"):
@@ -1763,16 +1936,17 @@ def protection_check(uid, ua, u, equity):
     day_loss = trading.realized_loss_today_usd(uid, mode)
     week = storage.closed_trades(uid, mode, since=time.time() - 7 * 86400)
     week_pnl = sum(float(t["realized_pnl"] or 0) for t in week)
-    if week_pnl < 0 and -week_pnl >= equity * WEEK_LOSS_PCT / 100:
+    week_pct, day_pct = float(u["week_stop_pct"]), float(u["day_stop_pct"])
+    if week_pnl < 0 and -week_pnl >= equity * week_pct / 100:
         storage.set_setting(uid, "full_auto", 0)
         storage.set_setting(uid, "auto_trade", 0)
         notify(uid, f"🛡️ {name}، وقفت التداول التلقائي حماية لراس مالك.\n"
-                    f"خسارة الأسبوع {signed_both(week_pnl)} وصلت {WEEK_LOSS_PCT:g}% من رصيدك.\n"
+                    f"خسارة الأسبوع {signed_both(week_pnl)} وصلت {week_pct:g}% من رصيدك.\n"
                     "الصفقات المفتوحة يبقى وقفها شغال. لما تبي ترجع شغلني من «🤖 تداول تلقائي كامل».")
         return False
-    if day_loss >= equity * DAY_LOSS_PCT / 100:
+    if day_loss >= equity * day_pct / 100:
         storage.set_setting(uid, "auto_paused_until", _midnight_utc_tomorrow())
-        notify(uid, f"🛡️ {name}، خسرنا اليوم {both(day_loss)} ({DAY_LOSS_PCT:g}% من رصيدك)، "
+        notify(uid, f"🛡️ {name}، خسرنا اليوم {both(day_loss)} ({day_pct:g}% من رصيدك)، "
                     "فوقفت الدخول لين بكرة. لا تزعل، بكرة نعوضها إن شاء الله 💪")
         return False
     return True
@@ -1798,13 +1972,13 @@ def full_auto_user(uid):
         return
     held = {p.symbol for p in ua.positions()}
     busy = held | {t["symbol"] for t in open_now} | {t["symbol"] for t in storage.pending_entries(uid)}
-    pick = picks.best_today(ua, float(u["buy_dip_pct"]), exclude=busy | _blocked_today(u))
-    if not pick or pick["confidence"] < CONF_MIN:
+    best = mc_best(uid, ua, exclude=busy | _blocked_today(u))
+    if not best or best["mc"]["p_target1"] < float(u["conf_min"]):
         return
-    sym = pick["ind"]["symbol"]
-    price = ua.last_price(sym) or pick["ind"]["close"]
-    print(f"fullauto: user {uid} proposing {sym} conf {pick['confidence']}")
-    make_proposal(uid, sym, price, equity, price, picks.why_best(pick), pick["confidence"])
+    sym = best["symbol"]
+    print(f"fullauto: user {uid} proposing {sym} p={best['mc']['p_target1']}")
+    make_proposal(uid, sym, best["price"], equity, best["price"],
+                  f"{best['reason']} | نسبة النجاح من محاكاة 10,000: {best['mc']['p_target1']}%")
 
 
 # ----- 🏆 أفضل سهم اليوم -----
@@ -1840,9 +2014,9 @@ def cmd_today(ctx, refresh=False):
         price = ind["close"]
     updated = datetime.fromtimestamp(ts, timezone.utc).astimezone(
         __import__("zoneinfo").ZoneInfo("Asia/Riyadh")).strftime("%H:%M")
-    if pick["confidence"] < CONF_MIN:
+    if pick["confidence"] < conf_of(ctx.user_id):
         ctx.reply(f"🏆 أفضل سهم اليوم\n{SEP}\n😐 اليوم ما فيه سهم قوي، لا تدخل.\n"
-                  f"أقرب واحد: {sym} بسعر {both(price)} ونسبة ثقة {pick['confidence']}% (أقل من {CONF_MIN}%).\n"
+                  f"أقرب واحد: {sym} بسعر {both(price)} ونسبة ثقة {pick['confidence']}% (أقل من {conf_of(ctx.user_id):g}%).\n"
                   f"{SEP}\nآخر تحديث: {updated} (يتحدث كل ساعة)",
                   buttons=[[("🔄 حدّث الحين", "today:refresh"), (f"📈 {sym}", f"stk:{sym}")]])
         return None
@@ -2207,11 +2381,259 @@ def _ai_key_step(ctx):
 # ---------- routes ----------
 
 def cmd_unknown(ctx):
-    return "ما فهمت 🤔 استخدم الأزرار تحت."
+    return clarify(ctx)
+
+
+def clarify(ctx):
+    ctx.reply(f"وضح لي أكثر يا {name_of(ctx.user_id, ctx)} 🙏 تقصد سهم معين ولا تبي أفضل فرصة؟",
+              buttons=[[("🔎 سهم معين", "ask:stock"), ("🎯 أفضل فرصة", "best:1")]])
+    return None
+
+
+def cb_ask(ctx, arg):
+    return "اكتب لي اسم السهم بالعربي أو رمزه، مثلاً: تسلا، ابل، NVDA 👌"
+
+
+# ---------- سليمان: free-text chat ----------
+
+def _stock_chat(ctx, sym, greet=""):
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    try:
+        bars = ua.daily_bars([sym]).get(sym)
+        price = ua.last_price(sym)
+        equity = _equity(ua)
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    if not bars:
+        ctx.reply(f"{greet}ما لقيت بيانات لـ {sym} 🤔 متأكد من الاسم؟")
+        return None
+    r = mc_for(ctx.user_id, sym, bars, price, equity)
+    if not r:
+        ctx.reply(f"{greet}بيانات {sym} ما تكفي للتحليل الحين.")
+        return None
+    p = stage_mc_draft(ctx.user_id, r, equity)
+    conf = conf_of(ctx.user_id)
+    mood = {GREEN: "شكله حلو الحين 👌", YELLOW: "خلنا نصبر عليه شوي ⏳", RED: "ما أنصحك فيه الحين 🙅‍♂️"}[r["verdict"]]
+    buy_row = [] if r["verdict"] == RED else [[("🤖 ادخل لي فيه تلقائي", f"pick:{sym}")]]
+    ctx.reply(f"{greet}{r['symbol']} سعره الحين {both(r['price'])}، {mood}\n"
+              f"{VERDICT_LABEL[r['verdict']]}: {r['reason']}\n{mc_lines(r, conf)}\n{SEP}\n"
+              f"لو دخلت: {fmt_qty(p['qty'])} سهم بـ {both(p['amount_usd'])}\n"
+              f"🎯 الهدف الأول {both(p['target1'])} | 🏁 الثاني {both(p['target2'])}\n🛑 الوقف {both(p['stop'])}",
+              buttons=buy_row + (plan_buttons(sym) if buy_row else [[("🎯 أفضل فرصة", "best:1")]]))
+    return None
+
+
+def _buy_for_me(ctx, sym, mem):
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    name = name_of(ctx.user_id, ctx)
+    conf = conf_of(ctx.user_id)
+    try:
+        equity = _equity(ua)
+        if sym:
+            r = mc_for(ctx.user_id, sym, ua.daily_bars([sym]).get(sym) or [], ua.last_price(sym), equity)
+        else:
+            ctx.reply(f"أبشر يا {name}، أدور لك أفضل سهم الحين وأسوي محاكاة 10,000 مسار 🔎")
+            r = mc_best(ctx.user_id, ua)
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    if not r:
+        ctx.reply("ما قدرت أجيب بيانات الحين، جرب بعد شوي 🙏")
+        return None
+    mem["symbol"] = r["symbol"]
+    if r["verdict"] == RED:
+        ctx.reply(f"صراحة يا {name}، {r['symbol']} ما أنصحك فيه الحين 🙅‍♂️ {r['reason']}.\n"
+                  "ما بدخل فيه، تبي أدور لك سهم أحسن؟", buttons=[[("🎯 أفضل فرصة", "best:1")]])
+        return None
+    if r["mc"]["p_target1"] < conf:
+        ctx.reply(f"صراحة يا {name}، أفضل شي لقيته {r['symbol']} بس نسبة النجاح {r['mc']['p_target1']}% "
+                  f"وهي أقل من ثقتك {conf:g}%، فما بدخل 🙅‍♂️ نعوضها بفرصة أحسن إن شاء الله.",
+                  buttons=[[("⚙️ إعدادات نسبي", "pct"), (f"📈 {r['symbol']}", f"stk:{r['symbol']}")]])
+        return None
+    p = stage_mc_draft(ctx.user_id, r, equity)
+    ctx.reply(f"تم يا {name} 💪 لقيت {r['symbol']} بنسبة نجاح {r['mc']['p_target1']}% (فوق ثقتك {conf:g}%).\n"
+              f"بدخل لك {fmt_qty(p['qty'])} سهم بـ {both(p['amount_usd'])}، وأبيع لحالي على الأهداف والوقف.")
+    return cb_pick(ctx, r["symbol"])
+
+
+def _feelings_data(ctx):
+    mode = mode_of(ctx.user_id)
+    start = time.time() - time.time() % 86400
+    today = sum(float(t["realized_pnl"] or 0) for t in storage.closed_trades(ctx.user_id, mode, since=start))
+    return today, len(storage.open_trades(ctx.user_id, mode))
+
+
+def chat_reply(ctx):
+    uid = ctx.user_id
+    text = ctx.text.strip()
+    norm = chat.normalize(text)
+    name = name_of(uid, ctx)
+    mem = chat.memory(uid)
+    # Short typed keywords keep working like before (محفظتي، صفقاتي ...).
+    if len(norm.split()) <= 3:
+        fn = tg.match(text, LEGACY_ROUTES)
+        if fn:
+            return fn(ctx)
+    if ai.enabled():
+        reply = chat.claude_reply(ai, uid, name, text, lambda n, a: run_tool(ctx, n, a), mem)
+        if reply:
+            ctx.reply(reply)
+            return None
+    sym = chat.find_symbol(norm, set(alp.MARKET))
+    if sym:
+        mem["symbol"] = sym
+    intents = chat.detect(norm)
+    setting = chat.detect_setting(norm)
+    greet = f"هلا {name} 👋 " if "greeting" in intents else ""
+    if "stop_auto" in intents:
+        u = storage.get_user(uid)
+        storage.set_setting(uid, "full_auto", 0)
+        storage.set_setting(uid, "auto_trade", 0)
+        proposals.pop(uid, None)
+        ctx.reply(f"✅ تم يا {name}، وقفت التداول التلقائي 🛑"
+                  + ("\nالصفقات المفتوحة يبقى وقف الخسارة حقها شغال." if u["full_auto"] or u["auto_trade"] else
+                     "\n(كان موقف أصلاً)"))
+        return None
+    if setting:
+        field, value = setting
+        if apply_setting(ctx, field, value, show=False):
+            ctx.reply(f"أبشر يا {name} 👌 من الحين {SETTING_NAMES[field]} = {setting_shown(field, value)}")
+        return None
+    if "start_auto" in intents:
+        return cmd_full_auto(ctx)
+    saudi = chat.find_saudi(norm)
+    if saudi and not sym:
+        ctx.reply(f"{greet}{saudi} سهم سعودي يا {name} 🇸🇦 الأسهم السعودية بتجي مع ربط IBKR إن شاء الله، "
+                  "للحين أتداول لك الأمريكي من Alpaca.")
+        return None
+    if "loss" in intents:
+        today, open_n = _feelings_data(ctx)
+        ctx.reply(f"لا تزعل يا {name} 🤍 الخسارة جزء من اللعبة، وأهم شي راس المال يبقى.\n"
+                  f"اليوم: {signed_both(today)} | صفقات مفتوحة: {open_n}\n"
+                  "اللي أنصحك فيه: لا تطارد الخسارة بصفقة متهورة، خل الوقف يشتغل، وخفف نسبة الدخول شوي لين ترتاح. "
+                  "وأنا معك، بنعوضها إن شاء الله 💪",
+                  buttons=[[("📂 صفقاتي", "trades"), ("⚙️ إعدادات نسبي", "pct")]])
+        return None
+    if "fear" in intents:
+        ctx.reply(f"طبيعي تخاف يا {name} 😊 كل المتداولين يخافون. اللي يطمنك:\n"
+                  "• كل صفقة لها وقف خسارة، يعني الخسارة محددة من البداية\n"
+                  f"• ما أدخل إلا إذا نسبة النجاح فوق ثقتك {conf_of(uid):g}%\n"
+                  "• تقدر تبدأ على Paper (فلوس وهمية) لين تتعود\nتبي أشوف لك فرصة الحين وأقول لك نسبتها؟",
+                  buttons=[[("🎯 أفضل فرصة", "best:1"), ("⚙️ إعدادات نسبي", "pct")]])
+        return None
+    if "win" in intents:
+        today, _ = _feelings_data(ctx)
+        ctx.reply(f"يا سلام يا {name} 🎉 مبروك! اليوم {signed_both(today)}. لا تطمع، خل الأهداف تشتغل 😉")
+        return None
+    if "buy_for_me" in intents and (sym or "best" in intents or mem["symbol"]):
+        target = sym or (None if "best" in intents else mem["symbol"])
+        return _buy_for_me(ctx, target, mem)
+    if "how_many" in intents:
+        target = sym or mem["symbol"]
+        if not target:
+            ctx.reply(f"أي سهم تقصد يا {name}؟ قول لي اسمه وأحسب لك كم تشتري 👌")
+            return None
+        return _stock_chat(ctx, target, greet)
+    if "best" in intents:
+        return cmd_best(ctx)
+    if sym or ("opinion" in intents and mem["symbol"]):
+        return _stock_chat(ctx, sym or mem["symbol"], greet)
+    if "balance" in intents:
+        return cmd_fund(ctx)
+    if "trades" in intents:
+        return cmd_trades(ctx)
+    if "how_are_you" in intents:
+        ctx.reply(f"{greet}بخير الحمد لله يا {name} 😄 وأنت وش أخبارك؟ تبي أشوف لك وش وضع السوق اليوم؟",
+                  buttons=[[("🎯 أفضل فرصة", "best:1"), ("💼 محفظتي", "trades")]])
+        return None
+    if "what_do" in intents:
+        ctx.reply(f"أتابع لك السوق يا {name} 👀 أدور الفرص، وأحلل الأسهم، وأتداول عنك لو شغلت التداول التلقائي، "
+                  "وأنبهك وقت الشراء والبيع. اسألني عن أي سهم، مثلاً: «وش رايك بتسلا؟»")
+        return None
+    if "bored" in intents:
+        ctx.reply(f"ملل؟ 😅 تعال نسولف عن الفلوس يا {name}! تبي أطلع لك أفضل سهم اليوم ونشوف نسبته؟",
+                  buttons=[[("🎯 أفضل فرصة", "best:1"), ("📉 سهم نازل", "dipmenu")]])
+        return None
+    if "thanks" in intents:
+        ctx.reply(f"العفو يا {name} 🤍 أنا بالخدمة دايم.")
+        return None
+    if "greeting" in intents:
+        today, open_n = _feelings_data(ctx)
+        ctx.reply(f"هلا والله يا {name} 👋 نورت! عندك {open_n} صفقة مفتوحة، واليوم {signed_both(today)}.\n"
+                  "وش تبي نسوي؟ اسألني عن سهم أو قل «شوف لي سهم حلو».")
+        return None
+    if "opinion" in intents:
+        ctx.reply(f"على أي سهم تبي رايي يا {name}؟ قول لي اسمه 👌",
+                  buttons=[[("🎯 أفضل فرصة", "best:1")]])
+        return None
+    return clarify(ctx)
+
+
+def run_tool(ctx, name, args):
+    """Tools for Claude: real data only, scoped to this user."""
+    uid = ctx.user_id
+    mode = mode_of(uid)
+    ua = trading.user_client(uid, mode)
+    if name == "get_settings":
+        u = storage.get_user(uid)
+        return {k: u[k] for k in ("trade_pct", "day_stop_pct", "week_stop_pct", "tp_pct", "t2_pct", "sl_pct",
+                                  "conf_min", "mode", "full_auto")}
+    if name == "set_setting":
+        ok = apply_setting(ctx, args["name"], float(args["value"]), show=False)
+        return {"ok": bool(ok)}
+    if name == "set_auto_trading":
+        if args.get("on"):
+            return {"ok": False, "note": "التشغيل يحتاج تأكيد من شاشة التداول التلقائي", "shown": bool(cmd_full_auto(ctx) or True)}
+        storage.set_setting(uid, "full_auto", 0)
+        storage.set_setting(uid, "auto_trade", 0)
+        proposals.pop(uid, None)
+        return {"ok": True, "auto": "off"}
+    if not ua:
+        return {"error": "حساب Alpaca مو مربوط"}
+    equity = _equity(ua)
+    if name == "get_account":
+        a = ua.account()
+        return {"mode": mode, "equity_sar": round(float(a.equity) * SAR_RATE, 2), "cash_sar": round(float(a.cash) * SAR_RATE, 2),
+                "equity_usd": float(a.equity), "day_change_sar": round((float(a.equity) - float(a.last_equity)) * SAR_RATE, 2)}
+    if name == "get_trades":
+        start = time.time() - time.time() % 86400
+        return {"open": [{"symbol": t["symbol"], "qty": t["qty"], "entry_sar": round(float(t["entry_price"]) * SAR_RATE, 2),
+                          "stop_sar": round(float(t["stop"]) * SAR_RATE, 2), "target1_sar": round(float(t["target1"]) * SAR_RATE, 2)}
+                         for t in storage.open_trades(uid, mode)],
+                "today_pnl_sar": round(sum(float(t["realized_pnl"] or 0) for t in storage.closed_trades(uid, mode, since=start)) * SAR_RATE, 2)}
+    if name in ("analyze_stock", "best_pick"):
+        if name == "best_pick":
+            r = mc_best(uid, ua)
+        else:
+            sym = str(args.get("symbol", "")).upper()
+            r = mc_for(uid, sym, ua.daily_bars([sym]).get(sym) or [], ua.last_price(sym), equity)
+        if not r:
+            return {"error": "ما فيه بيانات"}
+        p = stage_mc_draft(uid, r, equity)
+        return {"symbol": r["symbol"], "price_sar": round(r["price"] * SAR_RATE, 2), "verdict": VERDICT_LABEL[r["verdict"]],
+                "reason": r["reason"], "success_pct_10000_sims": r["mc"]["p_target1"], "user_confidence_pct": conf_of(uid),
+                "qty": p["qty"], "amount_sar": p["amount_sar"], "target1_sar": round(p["target1"] * SAR_RATE, 2),
+                "target2_sar": round(p["target2"] * SAR_RATE, 2), "stop_sar": round(p["stop"] * SAR_RATE, 2)}
+    if name == "buy_for_me":
+        sym = args.get("symbol")
+        _buy_for_me(ctx, str(sym).upper() if sym else None, chat.memory(uid))
+        return {"ok": True, "note": "تم إرسال تفاصيل الدخول للمستخدم"}
+    return {"error": "أداة غير معروفة"}
 
 
 # Order matters: more specific triggers first.
-ROUTES = [
+BUTTON_ROUTES = [
+    (BTN_FULL_AUTO, lambda ctx: cmd_full_auto(ctx)), (BTN_TODAY, lambda ctx: cmd_today(ctx)),
+    (BTN_DIP, lambda ctx: cmd_dip(ctx)), (BTN_PCT, cmd_pct),
+    (BTN_SIGNUP, lambda ctx: cmd_signup(ctx)), (BTN_FUND, lambda ctx: cmd_fund(ctx)),
+    (BTN_LINK, lambda ctx: cmd_link(ctx)), ("الوضع: Paper", lambda ctx: cmd_mode(ctx)),
+    ("الوضع: Live", lambda ctx: cmd_mode(ctx)),
+]
+
+ROUTES = BUTTON_ROUTES + [
     ("/admin", lambda ctx: cmd_admin(ctx)),
     ("/start", cmd_start), ("/help", cmd_start), ("/cancel", cmd_cancel),
     ("/ربط", cmd_link), ("/link", cmd_link),
@@ -2248,11 +2670,13 @@ CALLBACKS = {
     "adm": lambda ctx, a: cb_admin(ctx, a), "fund": cb_fund,
     "fa": cb_full_auto, "pgo": cb_prop_go, "pskip": cb_prop_skip, "pno": cb_prop_no,
     "today": cb_today, "pick": cb_pick, "nick": lambda ctx, a: cb_nick(ctx, a),
+    "pct": lambda ctx, a: cmd_pct(ctx), "ask": cb_ask, "dipmenu": lambda ctx, a: cmd_dip(ctx),
 }
 
 COMMANDS = [("start", "القائمة الرئيسية"), ("cancel", "إلغاء")]
+LEGACY_ROUTES = ROUTES
 
-tg.start_bot_thread(ROUTES, cmd_unknown, intercept, keyboard_for, COMMANDS, CALLBACKS)
+tg.start_bot_thread(ROUTES, chat_reply, intercept, keyboard_for, COMMANDS, CALLBACKS)
 print("البوت اشتغل في الكلاود ✅")
 
 

@@ -102,6 +102,11 @@ USER_MIGRATIONS = [
     ("auto_paused_until", "DOUBLE PRECISION DEFAULT 0"),
     ("nickname", "TEXT"),
     ("blocked_symbols", "TEXT DEFAULT ''"),
+    ("trade_pct", "DOUBLE PRECISION DEFAULT 5"),
+    ("day_stop_pct", "DOUBLE PRECISION DEFAULT 2"),
+    ("week_stop_pct", "DOUBLE PRECISION DEFAULT 10"),
+    ("t2_pct", "DOUBLE PRECISION DEFAULT 6"),
+    ("conf_min", "DOUBLE PRECISION DEFAULT 70"),
 ]
 
 APP_SETTINGS_SQL = """
@@ -211,10 +216,11 @@ COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc",
            "live_key_enc", "live_secret_enc", "mode", "auto_trade", "risk_pct", "trade_usd", "max_open",
            "notify_on", "paper_account", "live_account", "buy_dip_pct", "tp_pct", "sl_pct", "trade_sar",
            "max_loss_sar", "created_at", "full_auto", "full_auto_since", "auto_paused_until", "nickname",
-           "blocked_symbols")
+           "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min")
 SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3,
                      "notify_on": 1, "buy_dip_pct": 3.0, "tp_pct": 5.0, "sl_pct": 5.0, "trade_sar": 100.0,
-                     "max_loss_sar": 500.0, "full_auto": 0, "auto_paused_until": 0.0, "blocked_symbols": ""}
+                     "max_loss_sar": 500.0, "full_auto": 0, "auto_paused_until": 0.0, "blocked_symbols": "",
+                     "trade_pct": 5.0, "day_stop_pct": 2.0, "week_stop_pct": 10.0, "t2_pct": 6.0, "conf_min": 70.0}
 
 
 def _row_to_user(row):
@@ -238,8 +244,8 @@ def touch_user(telegram_id, username, first_name):
         _execute("UPDATE users SET username = ?, first_name = ? WHERE telegram_id = ?",
                  (username, first_name, int(telegram_id)))
         return False
-    _execute("INSERT INTO users (telegram_id, username, first_name, last_alert, created_at) VALUES (?, ?, ?, '', ?)",
-             (int(telegram_id), username, first_name, time.time()))
+    _execute("INSERT INTO users (telegram_id, username, first_name, last_alert, created_at, tp_pct, t2_pct, sl_pct) "
+             "VALUES (?, ?, ?, '', ?, 3, 6, 3)", (int(telegram_id), username, first_name, time.time()))
     return True
 
 
@@ -330,7 +336,7 @@ def auto_trade_user_ids():
 
 SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open", "notify_on", "buy_dip_pct", "tp_pct",
             "sl_pct", "trade_sar", "max_loss_sar", "full_auto", "full_auto_since", "auto_paused_until", "nickname",
-            "blocked_symbols"}
+            "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min"}
 
 
 def signal_sent_recently(telegram_id, key, within):

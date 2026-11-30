@@ -4,3 +4,4 @@ flask
 anthropic
 cryptography
 pg8000
+numpy

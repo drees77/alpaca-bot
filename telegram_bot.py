@@ -140,7 +140,9 @@ def match(text, routes):
                 return fn
         return None
     for trigger, fn in routes:
-        if not trigger.startswith("/") and trigger in text:
+        # A button (or a keyword typed on its own). A longer sentence that merely contains the word
+        # goes to the chat instead, e.g. «وش رايك بتحليل تسلا» is not the «تحليل AI» button.
+        if not trigger.startswith("/") and trigger in text and len(text) - len(trigger) <= 6:
             return fn
     return None
 
