@@ -22,6 +22,8 @@ import modes
 import news
 import news_source
 import translate
+import ibkr_oauth
+import crypto_vault
 import picks
 import sim
 import smart
@@ -150,6 +152,7 @@ def keyboard_for(uid):
         [BTN_SIGNUP, BTN_FUND],
         [BTN_LINK],
         [BTN_NEWS],
+        [BTN_IBKR, "🇸🇦/🇺🇸 السوق"],
     ]
 
 
@@ -2270,7 +2273,14 @@ def market_events_once():
 # ---------- discipline: every entry passes the 5 checks first ----------
 
 def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", ind=None, verdict_value=None):
-    """Discipline gate -> open the trade -> remember why and which pattern (for the trader memory)."""
+    """Subscription gate -> price filter -> discipline gate -> open -> remember why/pattern."""
+    if not (is_admin(uid) or storage.is_subscribed(uid)):
+        raise trading.TradeError("يحتاج اشتراك فعّال")
+    u = storage.get_user(uid) or {}
+    price = float(p.get("entry") or 0)
+    if price > float(u.get("max_price_usd") or 300) or price < float(u.get("min_price_usd") or 1):
+        raise trading.TradeError(f"سعر {p['symbol']} خارج النطاق المسموح ({float(u.get('min_price_usd') or 1):g}-"
+                                 f"{float(u.get('max_price_usd') or 300):g}$)")
     ua = trading.user_client(uid, mode)
     if not ua:
         raise trading.TradeError("حسابك مو مربوط لهذا الوضع")
@@ -3100,6 +3110,116 @@ def cb_news_back(ctx, arg):
     return None
 
 
+# ---------- IBKR OAuth: link / unlink, broker choice, subscription gate ----------
+
+BTN_IBKR = "🔗 اربط حساب IBKR"
+
+
+@app.route("/ibkr/callback")
+def ibkr_callback():
+    from flask import request
+    try:
+        uid, token_json = ibkr_oauth.handle_callback(request.args.to_dict())
+    except Exception as e:
+        print(f"ibkr callback: {type(e).__name__}")
+        return "حصل خطأ، رجّع للبوت وحاول مرة ثانية.", 400
+    if uid and token_json:
+        try:
+            storage.save_ibkr_token(uid, token_json)   # encrypted (AES-256) before it touches the DB
+            notify(uid, "✅ تم ربط حساب IBKR بنجاح! بياناتك محفوظة مشفّرة، وتقدر تلغي الربط أي وقت.")
+        except Exception as e:
+            print(f"ibkr save: {type(e).__name__}")
+        return "✅ تم الربط، ترجع للبوت في تليجرام.", 200
+    return "ما اكتمل الربط. رجّع للبوت وحاول مرة ثانية.", 200
+
+
+def ibkr_menu(ctx):
+    uid = ctx.user_id
+    linked = storage.has_ibkr(uid)
+    u = storage.get_user(uid) or {}
+    status = "✅ مربوط" if linked else "❌ مو مربوط"
+    lines = [f"🔗 حساب IBKR (سعودي 🇸🇦): {status}",
+             "بياناتك مشفّرة (AES-256)، ومحد يقدر يشوفها — ولا أنا. تقدر تحذفها أي وقت.",
+             ""]
+    rows = []
+    if not ibkr_oauth.configured():
+        lines.append("⏳ تكامل IBKR قيد التجهيز: يحتاج اعتماد IBKR الرسمي كمزوّد OAuth. "
+                     "أول ما يكتمل الاعتماد، الزر يشتغل مباشرة.")
+        rows = [[("↩️ رجوع", "ibkrback")]]
+    elif linked:
+        rows = [[("❌ الغاء الربط", "ibkr:unlink")], [("↩️ رجوع", "ibkrback")]]
+    else:
+        state = ibkr_oauth.new_state(uid)
+        url = ibkr_oauth.authorize_url(state)
+        lines.append("اضغط الزر، سجّل دخولك في موقع IBKR الرسمي واضغط Allow. "
+                     "البوت ما يشوف باسوردك أبداً، يستلم توكن مشفّر بس.")
+        rows = [[("🔗 سجّل دخول IBKR (موقع IBKR)", url)], [("↩️ رجوع", "ibkrback")]]
+    ctx.reply("\n".join(lines), buttons=rows) if not ctx.callback else ctx.show("\n".join(lines), rows)
+    return None
+
+
+def cmd_ibkr(ctx):
+    return ibkr_menu(ctx)
+
+
+def cb_ibkr(ctx, arg):
+    if arg == "unlink":
+        storage.delete_ibkr_token(ctx.user_id)
+        confirm(ctx, "تم إلغاء ربط IBKR وحذف التوكن نهائياً من السيرفر.")
+        return ibkr_menu(ctx)
+    return ibkr_menu(ctx)
+
+
+def cb_ibkr_back(ctx, arg):
+    ctx.reply("رجعناك للقائمة 👇")
+    return None
+
+
+# ---------- broker choice: 🇺🇸 أمريكي (Alpaca) / 🇸🇦 سعودي (IBKR) ----------
+
+def broker_menu(ctx):
+    u = storage.get_user(ctx.user_id) or {}
+    broker = u.get("broker") or "alpaca"
+    text = (f"اختر السوق اللي تتداول فيه:\n"
+            f"🇺🇸 أمريكي (Alpaca){' ✅' if broker == 'alpaca' else ''}\n"
+            f"🇸🇦 سعودي (IBKR){' ✅' if broker == 'ibkr' else ''}")
+    rows = [[("🇺🇸 أمريكي - Alpaca", "broker:alpaca"), ("🇸🇦 سعودي - IBKR", "broker:ibkr")]]
+    ctx.reply(text, buttons=rows) if not ctx.callback else ctx.show(text, rows)
+    return None
+
+
+def cb_broker(ctx, arg):
+    if arg not in ("alpaca", "ibkr"):
+        return None
+    if arg == "ibkr" and not storage.has_ibkr(ctx.user_id):
+        ctx.reply("لازم تربط حساب IBKR أول.", buttons=[[("🔗 اربط حساب IBKR", "ibkrmenu")]])
+        return None
+    before = (storage.get_user(ctx.user_id) or {}).get("broker") or "alpaca"
+    storage.set_setting(ctx.user_id, "broker", arg)
+    name = "🇺🇸 أمريكي (Alpaca)" if arg == "alpaca" else "🇸🇦 سعودي (IBKR)"
+    if before != arg:
+        confirm(ctx, f"تم التبديل للسوق {name}")
+    return broker_menu(ctx)
+
+
+# ---------- subscription gate (used before any real trade) ----------
+
+def subscription_ok(ctx):
+    """True if the user may trade; otherwise replies and returns False. Admins always pass."""
+    uid = ctx.user_id
+    if is_admin(uid) or storage.is_subscribed(uid):
+        return True
+    ctx.reply("🔒 التداول يحتاج اشتراك فعّال.\n"
+              "تواصل مع مشرف البوت لتفعيل اشتراكك. (تقدر تستخدم التحليل والأخبار بدون اشتراك.)",
+              buttons=[[("💬 كلّم المشرف", "subcontact")]])
+    return False
+
+
+def cb_sub_contact(ctx, arg):
+    admins = ", ".join(str(a) for a in ADMIN_IDS) or "-"
+    return "راسل المشرف لتفعيل اشتراكك 👤"
+
+
 # ---------- admin (only ADMIN_TELEGRAM_IDS; everyone else gets the normal "unknown" reply) ----------
 
 def _fmt_day(ts):
@@ -3150,6 +3270,7 @@ def admin_summary():
 def admin_buttons():
     return [[("👥 المستخدمين", "adm:users"), ("💹 الأرباح", "adm:pnl")],
             [("🔑 مفتاح Claude", "adm:key"), ("🗞️ مفتاح Finnhub", "adm:fh")],
+            [("💳 الاشتراكات", "adm:subs")],
             [("🔄 تحديث", "adm:home")]]
 
 
@@ -3227,6 +3348,29 @@ def cb_admin(ctx, arg):
     elif arg == "fhset":
         pending[ctx.user_id] = {"kind": "fhkey", "ts": time.time()}
         ctx.reply("الصق مفتاح Finnhub. بحذف رسالتك بعد ما أقرأها.", buttons=[[("↩️ إلغاء", "cancel")]])
+    elif arg == "subs":
+        users = storage.all_users()
+        subs = [u for u in users if storage.is_subscribed(u["telegram_id"])]
+        lines = [f"💳 الاشتراكات: {len(subs)} فعّال من {len(users)} مستخدم", ""]
+        rows = []
+        for u in users[:30]:
+            uid2 = u["telegram_id"]
+            on = storage.is_subscribed(uid2)
+            name = u.get("nickname") or u.get("first_name") or str(uid2)
+            rows.append([(f"{'✅' if on else '⬜'} {name} ({uid2})",
+                          f"adm:subtog:{uid2}")])
+        ctx.reply("\n".join(lines), buttons=rows + back)
+    elif arg.startswith("subtog:"):
+        uid2 = int(arg.split(":")[1])
+        on = not storage.is_subscribed(uid2)
+        storage.set_subscription(uid2, on)
+        try:
+            notify(uid2, "✅ تم تفعيل اشتراكك! تقدر تبدأ التداول." if on else
+                   "⏸️ تم إيقاف اشتراكك. تقدر تستخدم التحليل والأخبار، بس التداول موقوف.")
+        except Exception:
+            pass
+        confirm(ctx, f"{'فعّلت' if on else 'ألغيت'} اشتراك {uid2}")
+        cb_admin(ctx, "subs")
     elif arg == "keydel":
         ai.remove_key()
         confirm(ctx, "تم حذف مفتاح Claude. محرك التحليل الحين: المحلل المدمج")
@@ -3577,6 +3721,7 @@ BUTTON_ROUTES = [
     (BTN_FULL_AUTO, lambda ctx: cmd_full_auto(ctx)), (BTN_TODAY, lambda ctx: cmd_today(ctx)),
     (BTN_DIP, lambda ctx: cmd_dip(ctx)), (BTN_PCT, cmd_pct),
     (BTN_SIGNUP, lambda ctx: cmd_signup(ctx)), (BTN_FUND, lambda ctx: cmd_fund(ctx)),
+    (BTN_IBKR, lambda ctx: cmd_ibkr(ctx)), ("🇸🇦/🇺🇸 السوق", lambda ctx: broker_menu(ctx)),
     (BTN_LINK, lambda ctx: cmd_link(ctx)), ("الوضع: Paper", lambda ctx: cmd_mode(ctx)),
     ("الوضع: Live", lambda ctx: cmd_mode(ctx)),
 ]
@@ -3627,6 +3772,10 @@ CALLBACKS = {
     "nw": lambda ctx, a: cb_news_sym(ctx, a), "nwr": lambda ctx, a: cb_news_sym(ctx, a, refresh=True),
     "nwmenu": lambda ctx, a: cmd_news_menu(ctx), "nwsearch": lambda ctx, a: cb_news_search(ctx, a),
     "nwback": lambda ctx, a: cb_news_back(ctx, a),
+    "ibkrmenu": lambda ctx, a: cmd_ibkr(ctx), "ibkr": lambda ctx, a: cb_ibkr(ctx, a),
+    "ibkrback": lambda ctx, a: cb_ibkr_back(ctx, a),
+    "brokermenu": lambda ctx, a: broker_menu(ctx), "broker": lambda ctx, a: cb_broker(ctx, a),
+    "subcontact": lambda ctx, a: cb_sub_contact(ctx, a),
 }
 
 COMMANDS = [("start", "القائمة الرئيسية"), ("cancel", "إلغاء")]
@@ -3655,6 +3804,8 @@ def _translate_selfcheck():
 
 threading.Thread(target=_news_selfcheck, daemon=True).start()
 threading.Thread(target=_translate_selfcheck, daemon=True).start()
+print(crypto_vault._selftest())
+print(f"ibkr oauth: {'configured' if ibkr_oauth.configured() else 'not configured (pending IBKR approval)'}")
 print("البوت اشتغل في الكلاود ✅")
 
 

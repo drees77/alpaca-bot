@@ -113,6 +113,15 @@ USER_MIGRATIONS = [
     ("plan_amount_sar", "DOUBLE PRECISION"),
     ("plan_risk", "TEXT"),
     ("plan_since", "DOUBLE PRECISION"),
+    ("ibkr_token_enc", "TEXT"),
+    ("ibkr_linked_at", "DOUBLE PRECISION"),
+    ("broker", "TEXT DEFAULT 'alpaca'"),
+    ("ibkr_mode", "TEXT DEFAULT 'paper'"),
+    ("subscribed", "INTEGER DEFAULT 0"),
+    ("sub_until", "DOUBLE PRECISION"),
+    ("max_price_usd", "DOUBLE PRECISION DEFAULT 300"),
+    ("min_price_usd", "DOUBLE PRECISION DEFAULT 1"),
+    ("trail_pct", "DOUBLE PRECISION DEFAULT 5"),
 ]
 
 # Trade columns added later (why the trade was taken, its pattern) - for the trade plan and trader memory.
@@ -234,12 +243,16 @@ COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc",
            "notify_on", "paper_account", "live_account", "buy_dip_pct", "tp_pct", "sl_pct", "trade_sar",
            "max_loss_sar", "created_at", "full_auto", "full_auto_since", "auto_paused_until", "nickname",
            "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min", "beginner_on",
-           "beast_on", "beast_amount_sar", "plan_amount_sar", "plan_risk", "plan_since")
+           "beast_on", "beast_amount_sar", "plan_amount_sar", "plan_risk", "plan_since", "ibkr_token_enc",
+           "ibkr_linked_at", "broker", "ibkr_mode", "subscribed", "sub_until", "max_price_usd", "min_price_usd",
+           "trail_pct")
 SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3,
                      "notify_on": 1, "buy_dip_pct": 3.0, "tp_pct": 5.0, "sl_pct": 5.0, "trade_sar": 100.0,
                      "max_loss_sar": 500.0, "full_auto": 0, "auto_paused_until": 0.0, "blocked_symbols": "",
                      "trade_pct": 5.0, "day_stop_pct": 2.0, "week_stop_pct": 10.0, "t2_pct": 6.0, "conf_min": 70.0,
-                     "beginner_on": 0, "beast_on": 0, "beast_amount_sar": 500.0}
+                     "beginner_on": 0, "beast_on": 0, "beast_amount_sar": 500.0,
+                     "broker": "alpaca", "ibkr_mode": "paper", "subscribed": 0, "max_price_usd": 300.0,
+                     "min_price_usd": 1.0, "trail_pct": 5.0}
 
 
 def _row_to_user(row):
@@ -356,7 +369,8 @@ def auto_trade_user_ids():
 SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open", "notify_on", "buy_dip_pct", "tp_pct",
             "sl_pct", "trade_sar", "max_loss_sar", "full_auto", "full_auto_since", "auto_paused_until", "nickname",
             "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min", "beginner_on",
-            "beast_on", "beast_amount_sar", "plan_amount_sar", "plan_risk", "plan_since"}
+            "beast_on", "beast_amount_sar", "plan_amount_sar", "plan_risk", "plan_since",
+            "broker", "ibkr_mode", "subscribed", "sub_until", "max_price_usd", "min_price_usd", "trail_pct"}
 
 
 def signal_sent_recently(telegram_id, key, within):
@@ -410,6 +424,48 @@ def set_setting(telegram_id, name, value):
     if name not in SETTABLE:
         raise ValueError(name)
     _execute(f"UPDATE users SET {name} = ? WHERE telegram_id = ?", (value, int(telegram_id)))
+
+
+# ---------- IBKR OAuth token (AES-256 vault) + subscriptions ----------
+
+import crypto_vault
+
+
+def save_ibkr_token(telegram_id, token_json):
+    """Store the encrypted IBKR OAuth token blob. token_json is a JSON string; never stored plaintext."""
+    _execute("UPDATE users SET ibkr_token_enc = ?, ibkr_linked_at = ? WHERE telegram_id = ?",
+             (crypto_vault.encrypt(token_json), time.time(), int(telegram_id)))
+
+
+def get_ibkr_token(telegram_id):
+    """Decrypt and return the IBKR token JSON for this user only, or None. Caller must not log it."""
+    u = get_user(telegram_id)
+    if not u or not u.get("ibkr_token_enc"):
+        return None
+    return crypto_vault.decrypt(u["ibkr_token_enc"])
+
+
+def has_ibkr(telegram_id):
+    u = get_user(telegram_id)
+    return bool(u and u.get("ibkr_token_enc"))
+
+
+def delete_ibkr_token(telegram_id):
+    _execute("UPDATE users SET ibkr_token_enc = NULL, ibkr_linked_at = NULL WHERE telegram_id = ?",
+             (int(telegram_id),))
+
+
+def set_subscription(telegram_id, on, until=None):
+    _execute("UPDATE users SET subscribed = ?, sub_until = ? WHERE telegram_id = ?",
+             (1 if on else 0, until, int(telegram_id)))
+
+
+def is_subscribed(telegram_id):
+    u = get_user(telegram_id)
+    if not u or not u.get("subscribed"):
+        return False
+    until = u.get("sub_until")
+    return until is None or float(until) > time.time()
 
 
 # ---------- trades (each row belongs to one user) ----------
