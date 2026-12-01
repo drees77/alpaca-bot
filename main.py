@@ -21,6 +21,7 @@ import discipline
 import modes
 import news
 import news_source
+import translate
 import picks
 import sim
 import smart
@@ -2120,7 +2121,7 @@ def dip_block(ctx, d, equity, ua):
                else "📈 كم تتوقع يرتفع: ما أتوقع ارتفاع قريب\n")
             + f"⏰ متى تشتري: {when}")
     if news:
-        head += "\n📰 آخر خبر: " + news[0]["headline"][:140]
+        head += "\n📰 آخر خبر: " + translate.arabic_title(news[0], sym)
     opinion = ""
     if ai.enabled():
         opinion = ai_opinion(ctx, f"سهم {sym} نزل {d['change_pct']:.1f}%. هل النزول خوف مؤقت ولا الشركة فيها مشكلة؟ "
@@ -2710,7 +2711,7 @@ def morning_news_text(uid, ua):
                 worst, worst_chg = sym, chg
     return (f"☀️ صباح الخير {name}! رصيدك {bal}{ytxt}\n"
             f"📊 السوق أمس {mood} ({mkt:+.1f}%)\n"
-            f"📰 أهم خبر: {head[0]['headline'][:120] if head else 'ما لقيت خبر اليوم'}\n"
+            f"📰 أهم خبر: {translate.arabic_title(head[0], 'SPY') if head else 'ما لقيت خبر اليوم'}\n"
             f"⚠️ انتبه من: {f'{worst} نزل {worst_chg:.1f}%' if worst else 'ما فيه سهم نازل بقوة'}")
 
 
@@ -2834,7 +2835,17 @@ def news_reply(ctx, sym):
     if not ua:
         return None
     items, _ = recent_news(ua, sym)
-    ctx.reply(news.explain(sym, items, claude_news_text(sym, items)))
+    claude_text = claude_news_text(sym, items)
+    if not items or claude_text:
+        ctx.reply(news.explain(sym, items, claude_text and translate.arabic_only(claude_text, {sym})))
+        return None
+    a = news.analyze(items)
+    top = a["top"] or {"headline": items[0].get("headline", ""), "direction": 0}
+    t = translate.arabic_items([dict(items[0], headline=top["headline"])], sym)[0]
+    effect = {1: "غالباً يدعم السهم 🟢", -1: "غالباً يضغط على السهم 🔴", 0: "تأثيره على السهم مو واضح ⚪"}
+    ctx.reply(f"📰 {translate.company_ar(sym) or ''} {sym}: {t['title']}\n"
+              f"{t['meaning']}\n"
+              f"وش يعني؟ {effect[t['direction']]} (توقع مو أكيد)")
     return None
 
 
@@ -2926,7 +2937,7 @@ def news_alerts_once():
                 continue
             storage.mark_signal(uid, key)
             notify(uid, f"⚠️ خبر عاجل على سهمك {p.symbol}: {top['arabic']}\n"
-                        f"الخبر: {top['headline'][:140]}\n"
+                        f"الخبر: {translate.arabic_title({'headline': top['headline']}, p.symbol)}\n"
                         f"السهم {'طالع' if chg > 0 else 'نازل'} {abs(chg):.1f}% اليوم. (توقع مو أكيد)",
                    buttons=[[(f"💸 بيع {p.symbol}", f"sp:{p.symbol}"), (f"📈 {p.symbol}", f"stk:{p.symbol}")]])
 
@@ -2997,6 +3008,29 @@ def run_calculator(ctx, sym, amount):
 BTN_NEWS = "📰 أخبار الأسهم"
 NEWS_SYMBOLS = ["AAPL", "TSLA", "NVDA", "AMZN", "MSFT", "GOOGL", "META", "AMD"]
 NEWS_MOOD = {1: "🟢 إيجابي", -1: "🔴 سلبي", 0: "⚪ محايد"}
+NEWS_LEGEND = "🟢 إيجابي: الخبر حلو للسهم | 🔴 سلبي: الخبر مو حلو | ⚪ محايد: ما يأثر"
+AR_DAYS = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+
+
+def arabic_time(created_at):
+    """'2026-11-30 20:34' (UTC) -> 'أمس 11:34 م' in Saudi time."""
+    try:
+        t = datetime.strptime(created_at[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return ""
+    riyadh = __import__("zoneinfo").ZoneInfo("Asia/Riyadh")
+    t = t.astimezone(riyadh)
+    today = datetime.now(riyadh).date()
+    if t.date() == today:
+        day = "اليوم"
+    elif (today - t.date()).days == 1:
+        day = "أمس"
+    elif (today - t.date()).days < 7:
+        day = AR_DAYS[t.weekday()]
+    else:
+        day = f"{t.day}/{t.month}"
+    hour = t.hour % 12 or 12
+    return f"{day} {hour}:{t.minute:02d} {'ص' if t.hour < 12 else 'م'}"
 
 
 def news_menu_rows():
@@ -3015,17 +3049,15 @@ def cmd_news_menu(ctx):
 
 
 def stock_news_text(sym, items):
+    name = f"{translate.company_ar(sym)} {sym}".strip()
     if not items:
-        return f"📰 أخبار {sym}\n\nما لقيت خبر اليوم عن {sym}."
-    lines = [f"📰 آخر أخبار {sym}"]
-    for i, it in enumerate(items[:3], 1):
-        ar, direction, _ = news.classify(it.get("headline"))
-        src = (it.get("source") or "").split("/")[-1]
-        meta = " | ".join(x for x in (it.get("created_at", ""), src) if x)
-        lines.append(f"\n{i}) {it.get('headline', '')[:200]}"
-                     + (f"\n   ({ar})" if ar else "")
-                     + (f"\n   🕒 {meta}" if meta else "")
-                     + f"\n   {NEWS_MOOD[direction]}")
+        return f"📰 آخر أخبار {name}\n\nما لقيت خبر اليوم عن {name}."
+    lines = [f"📰 آخر أخبار {name}"]
+    for i, (it, t) in enumerate(zip(items[:3], translate.arabic_items(items[:3], sym)), 1):
+        when = arabic_time(it.get("created_at", ""))
+        lines.append(f"\n{i}) {t['title']}\n   {t['meaning']}\n   "
+                     + (f"🕐 {when} | " if when else "") + NEWS_MOOD[t["direction"]])
+    lines.append(f"\n{NEWS_LEGEND}")
     return "\n".join(lines)
 
 
@@ -3614,7 +3646,15 @@ def _news_selfcheck():
             print(f"news check: {name} failed: {type(e).__name__}: {str(e)[:80]}")
 
 
+def _translate_selfcheck():
+    try:
+        print(f"translate check: mymemory -> {translate._mymemory('Apple shares rise after strong iPhone sales')!r}")
+    except Exception as e:
+        print(f"translate check: mymemory failed: {type(e).__name__}: {str(e)[:80]}")
+
+
 threading.Thread(target=_news_selfcheck, daemon=True).start()
+threading.Thread(target=_translate_selfcheck, daemon=True).start()
 print("البوت اشتغل في الكلاود ✅")
 
 
