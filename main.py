@@ -45,7 +45,8 @@ def run_web():
     app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 10000)))
 
 
-threading.Thread(target=run_web, daemon=True).start()
+# NOTE: the web server is started at the very end, after ALL @app.route handlers
+# (including /ibkr/callback) are registered, so Flask never locks routing mid-startup.
 
 WATCH_SYMBOL = "AAPL"
 ALERT_HIGH = 280.0
@@ -3781,6 +3782,7 @@ CALLBACKS = {
 COMMANDS = [("start", "القائمة الرئيسية"), ("cancel", "إلغاء")]
 LEGACY_ROUTES = ROUTES
 
+threading.Thread(target=run_web, daemon=True).start()
 tg.start_bot_thread(ROUTES, chat_reply, intercept, keyboard_for, COMMANDS, CALLBACKS)
 
 
