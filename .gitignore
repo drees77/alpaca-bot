@@ -1,2 +1,16 @@
+# caches / local db
 __pycache__/
+*.pyc
 *.db
+
+# secrets — never commit these (keys live in Render env vars only)
+.env
+.env.*
+*.env
+gateway.env
+*.pem
+*.key
+*.p12
+*_secret*
+*credentials*
+ibkr_signing_private.pem
