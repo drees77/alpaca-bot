@@ -1,0 +1,26 @@
+# Per-user IBKR Client Portal Gateway (CPAPI) — the OFFICIAL IBKR software.
+# One container PER USER on your VPS. The user signs in themselves at IBKR's hosted
+# login page served by this gateway; the container never holds any password.
+#
+# Build once on the VPS:   docker build -f Dockerfile.gateway -t ibkr-gw:latest .
+#
+# NOTE: confirm the official download URL from IBKR's docs (it changes):
+#   https://www.interactivebrokers.com/en/trading/ib-api.php  (Client Portal API -> download)
+# Override without editing:  docker build --build-arg CPAPI_URL=... -t ibkr-gw:latest .
+FROM eclipse-temurin:21-jre
+
+ARG CPAPI_URL="https://download2.interactivebrokers.com/portal/clientportal.gw.zip"
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /gw
+RUN curl -fsSL "$CPAPI_URL" -o cp.zip && unzip -q cp.zip && rm cp.zip
+
+COPY start-gateway.sh /gw/start-gateway.sh
+RUN chmod +x /gw/start-gateway.sh
+
+# The gateway listens with its own (self-signed) TLS on 5000. Caddy on the host
+# terminates real TLS and reverse-proxies to 127.0.0.1:<hostport> -> 5000.
+EXPOSE 5000
+CMD ["/gw/start-gateway.sh"]

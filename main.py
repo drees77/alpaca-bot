@@ -24,6 +24,7 @@ import news_source
 import translate
 import ibkr_oauth
 import ibkr_gateway
+import ibkr_fleet
 import crypto_vault
 import picks
 import sim
@@ -3156,6 +3157,15 @@ def ibkr_menu(ctx):
         else:
             lines.append("🔴 ما قدرت أوصل لبوابتك الحين. تأكد إنها شغّالة.")
         rows = [[("🔄 تحقّق من الجلسة", "ibkr:check")], [("❌ الغاء الربط", "ibkr:unlink")], [("↩️ رجوع", "ibkrback")]]
+    elif ibkr_fleet.enabled():
+        lines.append("خطوات الربط (مرة وحدة):\n"
+                     "1) اضغط «اربط IBKR» — يجهّز لك رابط بوابتك الخاص تلقائياً\n"
+                     "2) افتح الرابط وسجّل دخول IBKR فيه بنفسك (باسوردك ما يوصل البوت)\n"
+                     "3) ارجع واضغط «تحقّق من الجلسة»\n"
+                     "بعدها يشتغل تلقائياً.")
+        rows = [[("🔗 اربط IBKR", "ibkr:provision")],
+                [("📖 الشرح الكامل", "ibkr:help")],
+                [("↩️ رجوع", "ibkrback")]]
     else:
         lines.append("خطوات الربط (مرة وحدة):\n"
                      "1) افتح رابط بوابتك وسجّل دخول IBKR فيه بنفسك (باسوردك ما يوصل البوت)\n"
@@ -3174,9 +3184,26 @@ def cmd_ibkr(ctx):
 
 def cb_ibkr(ctx, arg):
     if arg == "unlink":
+        if ibkr_fleet.enabled():
+            ibkr_fleet.deprovision(ctx.user_id)   # stop + remove the user's own gateway
         storage.delete_ibkr_token(ctx.user_id)
         confirm(ctx, "تم إلغاء ربط IBKR وحذف بيانات بوابتك نهائياً من السيرفر.")
         return ibkr_menu(ctx)
+    if arg == "provision":
+        ctx.reply("⏳ أجهّز لك بوابتك الخاصة...")
+        res = ibkr_fleet.provision(ctx.user_id)
+        if not res.get("ok"):
+            ctx.reply("🔴 ما قدرت أجهّز بوابتك الحين. حاول بعد شوي، ولو تكرّر بلّغ الدعم.",
+                      buttons=[[("🔁 جرّب مرة ثانية", "ibkr:provision")], [("↩️ رجوع", "ibkrback")]])
+            return None
+        # store the URL + per-user secret, encrypted (AES-256); no password is ever involved
+        storage.save_ibkr_token(ctx.user_id, ibkr_gateway.pack(res["url"], res.get("secret", "")))
+        ctx.reply("✅ جهّزت بوابتك الخاصة فيك وحدك.\n\n"
+                  "1) افتح رابطك وسجّل دخول IBKR فيه بنفسك (باسوردك ما يوصلنا أبداً):\n"
+                  f"{res['url']}\n\n"
+                  "2) وافق 2FA من جوالك، بعدين ارجع هنا واضغط «تحقّق من الجلسة».",
+                  buttons=[[("🔄 تحقّق من الجلسة", "ibkr:check")], [("↩️ رجوع", "ibkrback")]])
+        return None
     if arg == "seturl":
         pending[ctx.user_id] = {"kind": "ibkrurl", "ts": time.time()}
         ctx.reply("الصق رابط بوابتك (مثل https://my-ibkr-gateway-xxxx.onrender.com):",
@@ -3189,7 +3216,7 @@ def cb_ibkr(ctx, arg):
         elif st.get("ok"):
             ctx.reply("🟡 البوابة شغّالة بس الجلسة انتهت. افتح رابط بوابتك وسجّل دخول IBKR من جديد.")
         else:
-            ctx.reply("🔴 ما وصلت لبوابتك. تأكد إنها شغّالة (ما نامت في Render).")
+            ctx.reply("🔴 ما وصلت لبوابتك الحين. لو تكرّر، افتح رابطك وسجّل دخول IBKR من جديد.")
         return ibkr_menu(ctx)
     if arg == "help":
         ctx.reply("📖 باختصار: افتح رابط بوابتك، سجّل دخول IBKR فيها بنفسك، "

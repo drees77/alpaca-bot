@@ -1,0 +1,17 @@
+# Base Caddy config for the IBKR gateway fleet.
+#
+# Caddy terminates real TLS (Let's Encrypt, HTTP-01) for each user subdomain and
+# reverse-proxies to that user's local gateway. Per-user sites are written by the
+# manager into /etc/caddy/sites/<uid>.caddy and pulled in by the import below.
+#
+# DNS requirement: a wildcard A record  *.gw.<your-domain>  ->  <your VPS IP>
+# (and gw.<your-domain> -> same IP). Then each <token>.gw.<domain> gets a cert
+# automatically on first visit. No DNS API token needed.
+
+{
+    # email used for Let's Encrypt expiry notices (optional but recommended)
+    email you@example.com
+}
+
+# Pull in every per-user site the manager has written.
+import /etc/caddy/sites/*.caddy

@@ -1,0 +1,25 @@
+# systemd unit for the fleet manager. Install at /etc/systemd/system/gw-manager.service
+# then:  sudo systemctl daemon-reload && sudo systemctl enable --now gw-manager
+[Unit]
+Description=IBKR gateway fleet manager
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ibkr-fleet
+# Fill these in (keep GW_MANAGER_KEY secret, long and random):
+Environment=GW_MANAGER_KEY=CHANGE_ME_long_random
+Environment=GW_DOMAIN=gw.example.com
+Environment=GW_IMAGE=ibkr-gw:latest
+Environment=GW_MANAGER_LISTEN=127.0.0.1:9000
+Environment=GW_STATE_FILE=/var/lib/ibkr-fleet/state.json
+Environment=GW_SITES_DIR=/etc/caddy/sites
+Environment=GW_CADDYFILE=/etc/caddy/Caddyfile
+# gunicorn keeps it simple and single-worker (state is file-backed + locked):
+ExecStart=/opt/ibkr-fleet/venv/bin/gunicorn -w 1 -b 127.0.0.1:9000 gw_manager:app
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
