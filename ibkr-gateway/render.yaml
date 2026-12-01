@@ -1,0 +1,12 @@
+# One-click deploy of IBKR's official Client Portal Gateway to the USER'S own Render account.
+# Render reads this when the user clicks the "Deploy to Render" button in the README.
+services:
+  - type: web
+    name: my-ibkr-gateway
+    runtime: docker
+    dockerfilePath: ./ibkr-gateway/Dockerfile
+    plan: starter        # the gateway is a Java app; the free plan may be too small / sleeps
+    healthCheckPath: /
+    envVars:
+      - key: PORT
+        value: "5000"

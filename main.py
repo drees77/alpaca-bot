@@ -23,6 +23,7 @@ import news
 import news_source
 import translate
 import ibkr_oauth
+import ibkr_gateway
 import crypto_vault
 import picks
 import sim
@@ -442,7 +443,7 @@ def intercept(ctx):
         pending.pop(ctx.user_id, None)
         ctx.reply("تم الإلغاء.")
         return True
-    typed_key = (state["kind"] in ("aikey", "fhkey", "newssym") or
+    typed_key = (state["kind"] in ("aikey", "fhkey", "newssym", "ibkrurl") or
                  state["kind"] == "link" and (KEY_RE.match(ctx.text.strip()) or SECRET_RE.match(ctx.text.strip())))
     if ctx.text.startswith("/") or (not typed_key and tg.match(ctx.text, ROUTES)):
         pending.pop(ctx.user_id, None)  # pressed another button: leave the flow
@@ -455,6 +456,8 @@ def intercept(ctx):
         _fh_key_step(ctx)
     elif state["kind"] == "newssym":
         _news_sym_step(ctx)
+    elif state["kind"] == "ibkrurl":
+        _ibkr_url_step(ctx)
     else:
         _typed_step(ctx, state)
     return True
@@ -3136,29 +3139,35 @@ def ibkr_callback():
     return "ما اكتمل الربط. رجّع للبوت وحاول مرة ثانية.", 200
 
 
+DEPLOY_URL = "https://render.com/deploy?repo=https://github.com/drees77/alpaca-bot"
+
+
 def ibkr_menu(ctx):
     uid = ctx.user_id
     linked = storage.has_ibkr(uid)
-    u = storage.get_user(uid) or {}
     status = "✅ مربوط" if linked else "❌ مو مربوط"
     lines = [f"🔗 حساب IBKR (سعودي 🇸🇦): {status}",
-             "بياناتك مشفّرة (AES-256)، ومحد يقدر يشوفها — ولا أنا. تقدر تحذفها أي وقت.",
+             "الطريقة الرسمية للحساب الفردي: تشغّل بوابة IBKR الرسمية على حسابك، "
+             "وتسجّل دخولك في صفحة IBKR نفسها. البوت ما يشوف باسوردك ولا 2FA — يكلّم بوابتك بس.",
              ""]
-    rows = []
-    if not ibkr_oauth.verified():
-        lines.append(ibkr_oauth.status_text())
-        rows = [[("↩️ رجوع", "ibkrback")]]
-    elif linked:
-        rows = [[("❌ الغاء الربط", "ibkr:unlink")], [("↩️ رجوع", "ibkrback")]]
-    else:
-        url = ibkr_oauth.start_link(uid)   # gets a request token, then the IBKR authorize URL
-        if not url:
-            lines.append("⚠️ ما قدرت أبدأ الربط مع IBKR الحين، جرّب بعد شوي.")
-            rows = [[("🔄 جرّب مرة ثانية", "ibkrmenu")], [("↩️ رجوع", "ibkrback")]]
+    if linked:
+        st = ibkr_gateway.auth_status(storage.get_ibkr_token(uid))
+        if st.get("ok") and st.get("authenticated"):
+            lines.append("🟢 بوابتك شغّالة وجلستك فعّالة.")
+        elif st.get("ok"):
+            lines.append("🟡 بوابتك شغّالة بس جلستك مو فعّالة — افتح رابط بوابتك وسجّل دخول IBKR من جديد.")
         else:
-            lines.append("اضغط الزر، سجّل دخولك في موقع IBKR الرسمي واضغط Allow. "
-                         "البوت ما يشوف باسوردك ولا رمز 2FA أبداً، يستلم توكن مشفّر بس.")
-            rows = [[("🔗 سجّل دخول IBKR (موقع IBKR)", url)], [("↩️ رجوع", "ibkrback")]]
+            lines.append("🔴 ما قدرت أوصل لبوابتك الحين. تأكد إنها شغّالة.")
+        rows = [[("🔄 تحقّق من الجلسة", "ibkr:check")], [("❌ الغاء الربط", "ibkr:unlink")], [("↩️ رجوع", "ibkrback")]]
+    else:
+        lines.append("خطوات الربط:\n"
+                     "1) اضغط «انشر بوابتي» (ينشر برنامج IBKR على حسابك في Render)\n"
+                     "2) افتح رابط بوابتك وسجّل دخول IBKR فيه\n"
+                     "3) ارجع واضغط «ألصقت الرابط» وحط رابط بوابتك")
+        rows = [[("🚀 انشر بوابتي (Deploy to Render)", DEPLOY_URL)],
+                [("🔗 ألصقت الرابط — اربط ببوابتي", "ibkr:seturl")],
+                [("📖 الشرح الكامل", "ibkr:help")],
+                [("↩️ رجوع", "ibkrback")]]
     ctx.reply("\n".join(lines), buttons=rows) if not ctx.callback else ctx.show("\n".join(lines), rows)
     return None
 
@@ -3170,9 +3179,50 @@ def cmd_ibkr(ctx):
 def cb_ibkr(ctx, arg):
     if arg == "unlink":
         storage.delete_ibkr_token(ctx.user_id)
-        confirm(ctx, "تم إلغاء ربط IBKR وحذف التوكن نهائياً من السيرفر.")
+        confirm(ctx, "تم إلغاء ربط IBKR وحذف بيانات بوابتك نهائياً من السيرفر.")
+        return ibkr_menu(ctx)
+    if arg == "seturl":
+        pending[ctx.user_id] = {"kind": "ibkrurl", "ts": time.time()}
+        ctx.reply("الصق رابط بوابتك (مثل https://my-ibkr-gateway-xxxx.onrender.com):",
+                  buttons=[[("↩️ إلغاء", "cancel")]])
+        return None
+    if arg == "check":
+        st = ibkr_gateway.auth_status(storage.get_ibkr_token(ctx.user_id))
+        if st.get("ok") and st.get("authenticated"):
+            confirm(ctx, "🟢 جلستك فعّالة، كل شي تمام.")
+        elif st.get("ok"):
+            ctx.reply("🟡 البوابة شغّالة بس الجلسة انتهت. افتح رابط بوابتك وسجّل دخول IBKR من جديد.")
+        else:
+            ctx.reply("🔴 ما وصلت لبوابتك. تأكد إنها شغّالة (ما نامت في Render).")
+        return ibkr_menu(ctx)
+    if arg == "help":
+        ctx.reply("📖 الشرح الكامل خطوة بخطوة في ملف ibkr-gateway/README.md في مستودع البوت.\n"
+                  "باختصار: انشر البوابة بزر واحد، افتح رابطها، سجّل دخول IBKR فيها، "
+                  "بعدين الصق الرابط هنا. البوت ما يشوف باسوردك أبداً.")
         return ibkr_menu(ctx)
     return ibkr_menu(ctx)
+
+
+def _ibkr_url_step(ctx):
+    pending.pop(ctx.user_id, None)
+    url = ctx.text.strip()
+    if not re.match(r"^https://[\w.-]+(\.onrender\.com|\.[\w.-]+)(:\d+)?/?$", url):
+        ctx.reply("الرابط لازم يبدأ بـ https:// ويكون رابط بوابتك. جرّب مرة ثانية.",
+                  buttons=[[("🔁 جرّب مرة ثانية", "ibkr:seturl")]])
+        return
+    ctx.reply("⏳ أتحقق من بوابتك...")
+    st = ibkr_gateway.auth_status(ibkr_gateway.pack(url))
+    if not st.get("ok"):
+        ctx.reply("🔴 ما قدرت أوصل للبوابة على هذا الرابط. تأكد إنها شغّالة والرابط صحيح.",
+                  buttons=[[("🔁 جرّب مرة ثانية", "ibkr:seturl")]])
+        return
+    storage.save_ibkr_token(ctx.user_id, ibkr_gateway.pack(url))  # encrypted (AES-256)
+    if st.get("authenticated"):
+        confirm(ctx, "✅ تم ربط بوابتك بنجاح! جلستك فعّالة. اختر حساب IBKR من «🇸🇦/🇺🇸 السوق».")
+    else:
+        confirm(ctx, "✅ حفظت رابط بوابتك مشفّر. بس جلستك مو فعّالة — افتح رابط بوابتك وسجّل دخول IBKR، "
+                     "بعدها اضغط «تحقّق من الجلسة».")
+    return None
 
 
 def cb_ibkr_back(ctx, arg):
