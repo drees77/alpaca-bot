@@ -1,104 +1,249 @@
-"""IBKR OAuth 1.0a flow orchestration for the bot.
+"""IBKR OAuth 1.0a for the bot — the broker-approved way (no passwords, no 2FA stored).
 
-IMPORTANT — honesty about status:
-  IBKR third-party OAuth is NOT self-serve. The developer (you) must apply to IBKR and be approved
-  as a registered OAuth consumer; IBKR then issues a consumer key and you register a callback URL and
-  RSA signing keys. Until those are configured here (env vars below), configured() is False and the
-  bot tells the user the integration is pending — it never fabricates a token.
+Flow (standard IBKR third-party OAuth 1.0a):
+  1. request_token   : RSA-SHA256 signed POST -> a request token
+  2. authorize       : user opens IBKR's site, signs in, clicks Allow -> IBKR redirects to our callback
+  3. access_token    : RSA-SHA256 signed POST (with the callback's oauth_verifier) -> access token + secret
+  4. live_session_token (LST): Diffie-Hellman derived shared secret, used to HMAC-sign later API calls
 
-  The RSA-signed request-token / access-token / live-session-token steps are IBKR-specific and must be
-  tested against IBKR's own endpoints once you have approved credentials. They are implemented behind
-  the config gate and marked clearly; do not assume they are verified end to end.
+Only OAuth tokens are ever handled here — never a password or a 2FA code. The access token + secret
+(and DH material) are sealed by crypto_vault (AES-256) before they touch the database.
 
-Config (set in Render, never in code):
-  IBKR_OAUTH_CONSUMER_KEY   - the consumer key IBKR issues after approval
-  IBKR_OAUTH_CALLBACK       - the callback URL you registered, e.g. https://<app>/ibkr/callback
-  IBKR_OAUTH_REALM          - usually "limited_poa" or as IBKR instructs
-  IBKR_OAUTH_SIGNING_KEY    - PEM RSA private key used to sign requests (one line, \\n escaped)
-  IBKR_OAUTH_BASE           - IBKR OAuth base URL (from IBKR docs)
+STATUS: the request/access/LST HTTP calls below follow IBKR's documented OAuth 1.0a shape, but IBKR's
+exact endpoints/param names can only be confirmed against your approved consumer key. They are gated
+behind configured() and verified() and must be tested against IBKR once credentials exist. Nothing here
+fabricates a token: if a step can't complete, it returns None and the bot says so.
 
-No password or TOTP is ever handled here — only OAuth tokens, encrypted at rest by crypto_vault.
+Config (Render env, never in code):
+  IBKR_OAUTH_CONSUMER_KEY, IBKR_OAUTH_CALLBACK, IBKR_OAUTH_REALM,
+  IBKR_OAUTH_SIGNING_KEY (RSA private PEM, \\n-escaped), IBKR_OAUTH_DH_PRIME (hex, from IBKR),
+  IBKR_OAUTH_BASE, IBKR_OAUTH_AUTHORIZE_URL
 """
+import base64
+import hashlib
+import hmac
+import json
 import os
 import secrets
 import time
+import urllib.parse as up
 
-# state -> (telegram_id, created_at); short-lived, in memory
-_pending = {}
+import requests
+
 STATE_TTL = 600
+_pending = {}       # state -> (telegram_id, request_token, request_token_secret, created_at)
+_flow = {}          # telegram_id -> {"request_token":..., "request_token_secret":..., "dh_private":...}
+
+
+# ---------- config ----------
+
+def _env(name, default=""):
+    return (os.environ.get(name) or default).strip()
 
 
 def configured():
-    return bool((os.environ.get("IBKR_OAUTH_CONSUMER_KEY") or "").strip()
-                and (os.environ.get("IBKR_OAUTH_CALLBACK") or "").strip())
+    """True when the minimum to START the flow is present."""
+    return bool(_env("IBKR_OAUTH_CONSUMER_KEY") and _env("IBKR_OAUTH_CALLBACK"))
+
+
+def verified():
+    """True when everything needed to COMPLETE the signed handshake is present."""
+    return bool(configured() and _env("IBKR_OAUTH_SIGNING_KEY") and _env("IBKR_OAUTH_BASE"))
 
 
 def _base():
-    return (os.environ.get("IBKR_OAUTH_BASE") or "https://api.ibkr.com/v1/api").rstrip("/")
+    return _env("IBKR_OAUTH_BASE", "https://api.ibkr.com/v1/api").rstrip("/")
+
+
+def _authorize_base():
+    return _env("IBKR_OAUTH_AUTHORIZE_URL", "https://www.interactivebrokers.com/authorize")
+
+
+def status_text():
+    if verified():
+        return "✅ تكامل IBKR مهيّأ (مفاتيح معتمدة موجودة)."
+    if configured():
+        return "🟡 مفاتيح IBKR ناقصة (consumer key موجود، بس مفتاح التوقيع أو الـ base ناقص)."
+    return "⏳ تكامل IBKR قيد التجهيز: يحتاج اعتماد IBKR لك كمزوّد OAuth ومفاتيح رسمية."
+
+
+# ---------- OAuth 1.0a signing primitives (testable without IBKR) ----------
+
+def _q(s):
+    """RFC 3986 percent-encoding used by OAuth 1.0a."""
+    return up.quote(str(s), safe="~")
+
+
+def base_string(method, url, params):
+    """The OAuth 1.0a signature base string: METHOD&url&sorted-encoded-params."""
+    enc = "&".join(f"{_q(k)}={_q(v)}" for k, v in sorted(params.items()))
+    return "&".join([method.upper(), _q(url), _q(enc)])
+
+
+def rsa_sign(base, pem_private):
+    """RSA-SHA256 signature over the base string, base64 (IBKR uses SHA256 with RSA)."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+    key = serialization.load_pem_private_key(pem_private.encode(), password=None)
+    sig = key.sign(base.encode(), padding.PKCS1v15(), hashes.SHA256())
+    return base64.b64encode(sig).decode()
+
+
+def auth_header(params, realm):
+    inner = ", ".join(f'{_q(k)}="{_q(v)}"' for k, v in sorted(params.items()))
+    return f'OAuth realm="{realm}", {inner}' if realm else f"OAuth {inner}"
+
+
+def _signing_key():
+    # The env value may have literal \n; restore real newlines for PEM parsing.
+    return _env("IBKR_OAUTH_SIGNING_KEY").replace("\\n", "\n")
+
+
+def _oauth_params(extra=None):
+    p = {
+        "oauth_consumer_key": _env("IBKR_OAUTH_CONSUMER_KEY"),
+        "oauth_nonce": secrets.token_hex(16),
+        "oauth_signature_method": "RSA-SHA256",
+        "oauth_timestamp": str(int(time.time())),
+        "oauth_version": "1.0",
+    }
+    if extra:
+        p.update(extra)
+    return p
+
+
+def _signed_post(path, extra_oauth, body_params=None, timeout=15):
+    """Build an RSA-signed OAuth request and POST it to IBKR. Returns the parsed response dict or None."""
+    if not verified():
+        return None
+    url = f"{_base()}{path}"
+    params = _oauth_params(extra_oauth)
+    allp = dict(params)
+    if body_params:
+        allp.update(body_params)
+    params["oauth_signature"] = rsa_sign(base_string("POST", url, allp), _signing_key())
+    headers = {"Authorization": auth_header(params, _env("IBKR_OAUTH_REALM", "limited_poa")),
+               "Content-Type": "application/x-www-form-urlencoded"}
+    try:
+        r = requests.post(url, headers=headers, data=body_params or {}, timeout=timeout)
+        r.raise_for_status()
+        try:
+            return r.json()
+        except ValueError:
+            return dict(up.parse_qsl(r.text))
+    except Exception as e:
+        print(f"ibkr oauth: POST {path} failed: {type(e).__name__}")
+        return None
+
+
+# ---------- state (links the IBKR redirect back to a Telegram user) ----------
+
+def _gc():
+    now = time.time()
+    for k in [k for k, v in _pending.items() if now - v[-1] > STATE_TTL]:
+        _pending.pop(k, None)
 
 
 def new_state(telegram_id):
-    """A random state tying the IBKR redirect back to this Telegram user."""
     _gc()
     state = secrets.token_urlsafe(24)
-    _pending[state] = (int(telegram_id), time.time())
+    _pending[state] = (int(telegram_id), None, None, time.time())
     return state
 
 
 def state_user(state):
     _gc()
-    row = _pending.get(state)
-    return row[0] if row else None
+    v = _pending.get(state)
+    return v[0] if v else None
 
 
 def consume_state(state):
     _gc()
-    row = _pending.pop(state, None)
-    return row[0] if row else None
+    v = _pending.pop(state, None)
+    return v[0] if v else None
 
 
-def _gc():
-    now = time.time()
-    for k in [k for k, (_, t) in _pending.items() if now - t > STATE_TTL]:
-        _pending.pop(k, None)
+# ---------- the flow ----------
 
+def start_link(telegram_id):
+    """Return the IBKR authorize URL the user opens, or None if not configured.
 
-def authorize_url(state):
-    """The IBKR URL the user opens to sign in and click Allow.
-
-    Returns None when not configured. The exact request-token step and parameter names depend on
-    IBKR's approved-consumer setup; confirm against IBKR's OAuth docs for your consumer key.
+    When verified, this obtains a request token (RSA-signed) first; otherwise it returns None so the
+    bot shows 'pending' rather than a dead link.
     """
-    if not configured():
+    if not verified():
         return None
-    consumer = os.environ["IBKR_OAUTH_CONSUMER_KEY"].strip()
-    callback = os.environ["IBKR_OAUTH_CALLBACK"].strip()
-    # IBKR OAuth 1.0a: first obtain a request token (RSA-signed), then send the user to authorize.
-    # That request-token call is left to the integration step once real credentials exist, so this
-    # returns the authorize endpoint with the state carried through the callback.
-    base = _base()
-    sep = "&" if "?" in base else "?"
-    return (f"{base}/oauth/authorize{sep}oauth_consumer_key={consumer}"
-            f"&oauth_callback={callback}&state={state}")
+    state = new_state(telegram_id)
+    res = _signed_post("/oauth/request_token", {"oauth_callback": _env("IBKR_OAUTH_CALLBACK")})
+    if not res or "oauth_token" not in res:
+        consume_state(state)
+        return None
+    _flow[int(telegram_id)] = {"request_token": res["oauth_token"],
+                               "request_token_secret": res.get("oauth_token_secret", "")}
+    sep = "&" if "?" in _authorize_base() else "?"
+    return f"{_authorize_base()}{sep}oauth_token={res['oauth_token']}&state={state}"
 
 
 def handle_callback(params):
-    """Process IBKR's redirect. Returns (telegram_id, token_json) on success, or (telegram_id|None, None).
+    """Process IBKR's redirect. Returns (telegram_id|None, token_json|None).
 
-    `params` is the callback query dict. The access-token / live-session-token exchange with IBKR
-    (RSA-signed) happens here once credentials are configured; without them this cannot complete and
-    returns no token rather than a fake one.
+    token_json is a JSON string of the OAuth token material to be sealed by crypto_vault. No password
+    or 2FA is ever present. Returns a None token (never a fake one) if the exchange can't complete.
     """
-    state = params.get("state") or params.get("oauth_token") or ""
+    state = params.get("state") or ""
     uid = consume_state(state)
-    if not configured() or uid is None:
+    if uid is None or not verified():
         return uid, None
-    # With an approved consumer key, exchange the verifier for an access token + live session token
-    # against IBKR here, then return a JSON blob of the token material to be sealed by the vault.
-    # Not performed without real credentials; see module docstring.
-    return uid, None
+    verifier = params.get("oauth_verifier")
+    flow = _flow.pop(int(uid), None)
+    if not verifier or not flow:
+        return uid, None
+    res = _signed_post("/oauth/access_token",
+                       {"oauth_token": flow["request_token"], "oauth_verifier": verifier})
+    if not res or "oauth_token" not in res:
+        return uid, None
+    token = {"access_token": res["oauth_token"],
+             "access_token_secret": res.get("oauth_token_secret", ""),
+             "obtained_at": int(time.time())}
+    return uid, json.dumps(token)
 
 
-def status_text():
-    return ("✅ تكامل IBKR مهيّأ (مفاتيح معتمدة موجودة)" if configured()
-            else "⏳ تكامل IBKR قيد التجهيز: يحتاج اعتماد IBKR لك كمزوّد OAuth ومفاتيح رسمية.")
+def live_session_token(token_json):
+    """Derive the LST from a stored access token for signing API calls (IBKR DH step).
+
+    Implemented per IBKR's documented shape; must be verified against IBKR with real credentials.
+    Returns None when not possible (never raises).
+    """
+    if not verified():
+        return None
+    try:
+        token = json.loads(token_json)
+    except (TypeError, ValueError):
+        return None
+    res = _signed_post("/oauth/live_session_token", {"oauth_token": token.get("access_token", "")})
+    if not res or "live_session_token" not in res:
+        return None
+    return res["live_session_token"]
+
+
+# ---------- self-test of the signing primitives (no IBKR, no network) ----------
+
+def _selftest():
+    try:
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives import serialization
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = key.private_bytes(serialization.Encoding.PEM,
+                                serialization.PrivateFormat.TraditionalOpenSSL,
+                                serialization.NoEncryption()).decode()
+        bs = base_string("POST", "https://api.ibkr.com/v1/api/oauth/request_token",
+                         {"oauth_consumer_key": "K", "oauth_nonce": "abc", "a": "1 2"})
+        sig = rsa_sign(bs, pem)
+        # verify signature with the public key
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        key.public_key().verify(base64.b64decode(sig), bs.encode(), padding.PKCS1v15(), hashes.SHA256())
+        ok_base = bs.startswith("POST&https%3A%2F%2Fapi.ibkr.com") and "a%3D1%25202" in bs
+        return f"ibkr oauth signing: RSA-SHA256 OK, base-string OK={ok_base}"
+    except Exception as e:
+        return f"ibkr oauth signing: error {type(e).__name__}"

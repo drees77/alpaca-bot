@@ -3145,18 +3145,20 @@ def ibkr_menu(ctx):
              "بياناتك مشفّرة (AES-256)، ومحد يقدر يشوفها — ولا أنا. تقدر تحذفها أي وقت.",
              ""]
     rows = []
-    if not ibkr_oauth.configured():
-        lines.append("⏳ تكامل IBKR قيد التجهيز: يحتاج اعتماد IBKR الرسمي كمزوّد OAuth. "
-                     "أول ما يكتمل الاعتماد، الزر يشتغل مباشرة.")
+    if not ibkr_oauth.verified():
+        lines.append(ibkr_oauth.status_text())
         rows = [[("↩️ رجوع", "ibkrback")]]
     elif linked:
         rows = [[("❌ الغاء الربط", "ibkr:unlink")], [("↩️ رجوع", "ibkrback")]]
     else:
-        state = ibkr_oauth.new_state(uid)
-        url = ibkr_oauth.authorize_url(state)
-        lines.append("اضغط الزر، سجّل دخولك في موقع IBKR الرسمي واضغط Allow. "
-                     "البوت ما يشوف باسوردك أبداً، يستلم توكن مشفّر بس.")
-        rows = [[("🔗 سجّل دخول IBKR (موقع IBKR)", url)], [("↩️ رجوع", "ibkrback")]]
+        url = ibkr_oauth.start_link(uid)   # gets a request token, then the IBKR authorize URL
+        if not url:
+            lines.append("⚠️ ما قدرت أبدأ الربط مع IBKR الحين، جرّب بعد شوي.")
+            rows = [[("🔄 جرّب مرة ثانية", "ibkrmenu")], [("↩️ رجوع", "ibkrback")]]
+        else:
+            lines.append("اضغط الزر، سجّل دخولك في موقع IBKR الرسمي واضغط Allow. "
+                         "البوت ما يشوف باسوردك ولا رمز 2FA أبداً، يستلم توكن مشفّر بس.")
+            rows = [[("🔗 سجّل دخول IBKR (موقع IBKR)", url)], [("↩️ رجوع", "ibkrback")]]
     ctx.reply("\n".join(lines), buttons=rows) if not ctx.callback else ctx.show("\n".join(lines), rows)
     return None
 
@@ -3810,7 +3812,7 @@ def _translate_selfcheck():
 threading.Thread(target=_news_selfcheck, daemon=True).start()
 threading.Thread(target=_translate_selfcheck, daemon=True).start()
 print(crypto_vault._selftest())
-print(f"ibkr oauth: {'configured' if ibkr_oauth.configured() else 'not configured (pending IBKR approval)'}")
+print(f"ibkr oauth: configured={ibkr_oauth.configured()} verified={ibkr_oauth.verified()}")
 print("البوت اشتغل في الكلاود ✅")
 
 

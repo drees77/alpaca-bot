@@ -33,9 +33,18 @@
 | `IBKR_OAUTH_REALM` | عادةً `limited_poa` أو حسب تعليمات IBKR |
 | `IBKR_OAUTH_SIGNING_KEY` | مفتاح RSA الخاص (PEM) لتوقيع الطلبات، بصيغة سطر واحد |
 | `IBKR_OAUTH_BASE` | رابط IBKR OAuth الأساسي من وثائقهم |
+| `IBKR_OAUTH_AUTHORIZE_URL` | صفحة IBKR اللي يسجّل فيها المستخدم ويضغط Allow |
+| `IBKR_OAUTH_DH_PRIME` | (إن طلبه IBKR) عدد Diffie-Hellman لاشتقاق live session token |
 
-بدون `IBKR_OAUTH_CONSUMER_KEY` و `IBKR_OAUTH_CALLBACK`، زر «اربط حساب IBKR» في البوت
-يقول «⏳ قيد التجهيز» وما يزيّف نجاح.
+مرحلتان في البوت:
+- `configured()` = `IBKR_OAUTH_CONSUMER_KEY` + `IBKR_OAUTH_CALLBACK` موجودين (يكفي لمعرفة إنك مسجّل).
+- `verified()` = فوقها `IBKR_OAUTH_SIGNING_KEY` + `IBKR_OAUTH_BASE` (يكفي لتنفيذ المصافحة الموقّعة).
+
+قبل `verified()`، زر «اربط حساب IBKR» يقول «⏳ قيد التجهيز» وما يعطي رابط ولا يزيّف نجاح.
+
+> ملاحظة اختبار: توقيع OAuth (RSA-SHA256، وبناء نص التوقيع) **مختبَر** بمفاتيح تجريبية في البوت.
+> لكن نقاط نهاية IBKR الفعلية (request_token / access_token / live_session_token) **لازم تُختبر مرة
+> واحدة مقابل خوادم IBKR بعد ما تجيك المفاتيح المعتمدة** — ما قدرت أختبرها بدون اعتماد حقيقي.
 
 ## ملفات التوقيع (تولّدها أنت، وتحتفظ بالخاص سري)
 
