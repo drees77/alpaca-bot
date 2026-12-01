@@ -3139,16 +3139,13 @@ def ibkr_callback():
     return "ما اكتمل الربط. رجّع للبوت وحاول مرة ثانية.", 200
 
 
-DEPLOY_URL = "https://render.com/deploy?repo=https://github.com/drees77/alpaca-bot"
-
-
 def ibkr_menu(ctx):
     uid = ctx.user_id
     linked = storage.has_ibkr(uid)
     status = "✅ مربوط" if linked else "❌ مو مربوط"
     lines = [f"🔗 حساب IBKR (سعودي 🇸🇦): {status}",
-             "الطريقة الرسمية للحساب الفردي: تشغّل بوابة IBKR الرسمية على حسابك، "
-             "وتسجّل دخولك في صفحة IBKR نفسها. البوت ما يشوف باسوردك ولا 2FA — يكلّم بوابتك بس.",
+             "تربط حسابك عن طريق بوابة IBKR الرسمية: تفتح رابط بوابتك وتسجّل دخولك في صفحة IBKR "
+             "نفسها. البوت ما يشوف باسوردك ولا 2FA أبداً — يكلّم بوابتك بس.",
              ""]
     if linked:
         st = ibkr_gateway.auth_status(storage.get_ibkr_token(uid))
@@ -3160,12 +3157,11 @@ def ibkr_menu(ctx):
             lines.append("🔴 ما قدرت أوصل لبوابتك الحين. تأكد إنها شغّالة.")
         rows = [[("🔄 تحقّق من الجلسة", "ibkr:check")], [("❌ الغاء الربط", "ibkr:unlink")], [("↩️ رجوع", "ibkrback")]]
     else:
-        lines.append("خطوات الربط:\n"
-                     "1) اضغط «انشر بوابتي» (ينشر برنامج IBKR على حسابك في Render)\n"
-                     "2) افتح رابط بوابتك وسجّل دخول IBKR فيه\n"
-                     "3) ارجع واضغط «ألصقت الرابط» وحط رابط بوابتك")
-        rows = [[("🚀 انشر بوابتي (Deploy to Render)", DEPLOY_URL)],
-                [("🔗 ألصقت الرابط — اربط ببوابتي", "ibkr:seturl")],
+        lines.append("خطوات الربط (مرة وحدة):\n"
+                     "1) افتح رابط بوابتك وسجّل دخول IBKR فيه بنفسك (باسوردك ما يوصل البوت)\n"
+                     "2) ارجع هنا واضغط «اربط IBKR» والصق رابط بوابتك\n"
+                     "بعدها يشتغل تلقائياً.")
+        rows = [[("🔗 اربط IBKR", "ibkr:seturl")],
                 [("📖 الشرح الكامل", "ibkr:help")],
                 [("↩️ رجوع", "ibkrback")]]
     ctx.reply("\n".join(lines), buttons=rows) if not ctx.callback else ctx.show("\n".join(lines), rows)
@@ -3196,9 +3192,9 @@ def cb_ibkr(ctx, arg):
             ctx.reply("🔴 ما وصلت لبوابتك. تأكد إنها شغّالة (ما نامت في Render).")
         return ibkr_menu(ctx)
     if arg == "help":
-        ctx.reply("📖 الشرح الكامل خطوة بخطوة في ملف ibkr-gateway/README.md في مستودع البوت.\n"
-                  "باختصار: انشر البوابة بزر واحد، افتح رابطها، سجّل دخول IBKR فيها، "
-                  "بعدين الصق الرابط هنا. البوت ما يشوف باسوردك أبداً.")
+        ctx.reply("📖 باختصار: افتح رابط بوابتك، سجّل دخول IBKR فيها بنفسك، "
+                  "بعدين الصق الرابط هنا مرة وحدة. البوت ما يشوف باسوردك ولا 2FA أبداً — "
+                  "يكلّم بوابتك بس. التفاصيل في ibkr-gateway/README.md.")
         return ibkr_menu(ctx)
     return ibkr_menu(ctx)
 
