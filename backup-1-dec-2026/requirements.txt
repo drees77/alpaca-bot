@@ -1,0 +1,7 @@
+alpaca-py
+requests
+flask
+anthropic
+cryptography
+pg8000
+numpy
