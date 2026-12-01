@@ -148,6 +148,7 @@ def keyboard_for(uid):
         [f"الوضع: {'Paper' if mode == 'paper' else 'Live'}", BTN_ACCOUNT],
         [BTN_SIGNUP, BTN_FUND],
         [BTN_LINK],
+        [BTN_NEWS],
     ]
 
 
@@ -436,7 +437,7 @@ def intercept(ctx):
         pending.pop(ctx.user_id, None)
         ctx.reply("تم الإلغاء.")
         return True
-    typed_key = (state["kind"] in ("aikey", "fhkey") or
+    typed_key = (state["kind"] in ("aikey", "fhkey", "newssym") or
                  state["kind"] == "link" and (KEY_RE.match(ctx.text.strip()) or SECRET_RE.match(ctx.text.strip())))
     if ctx.text.startswith("/") or (not typed_key and tg.match(ctx.text, ROUTES)):
         pending.pop(ctx.user_id, None)  # pressed another button: leave the flow
@@ -447,6 +448,8 @@ def intercept(ctx):
         _ai_key_step(ctx)
     elif state["kind"] == "fhkey":
         _fh_key_step(ctx)
+    elif state["kind"] == "newssym":
+        _news_sym_step(ctx)
     else:
         _typed_step(ctx, state)
     return True
@@ -2989,6 +2992,83 @@ def run_calculator(ctx, sym, amount):
     return True
 
 
+# ---------- «📰 أخبار الأسهم» ----------
+
+BTN_NEWS = "📰 أخبار الأسهم"
+NEWS_SYMBOLS = ["AAPL", "TSLA", "NVDA", "AMZN", "MSFT", "GOOGL", "META", "AMD"]
+NEWS_MOOD = {1: "🟢 إيجابي", -1: "🔴 سلبي", 0: "⚪ محايد"}
+
+
+def news_menu_rows():
+    return [[(s, f"nw:{s}") for s in NEWS_SYMBOLS[:4]],
+            [(s, f"nw:{s}") for s in NEWS_SYMBOLS[4:]],
+            [("🔍 ابحث عن سهم ثاني", "nwsearch"), ("⬅️ رجوع للقائمة", "nwback")]]
+
+
+def cmd_news_menu(ctx):
+    text = "📰 أخبار الأسهم\nاختر السهم:"
+    if ctx.callback:
+        ctx.show(text, news_menu_rows())
+    else:
+        ctx.reply(text, buttons=news_menu_rows())
+    return None
+
+
+def stock_news_text(sym, items):
+    if not items:
+        return f"📰 أخبار {sym}\n\nما لقيت خبر اليوم عن {sym}."
+    lines = [f"📰 آخر أخبار {sym}"]
+    for i, it in enumerate(items[:3], 1):
+        ar, direction, _ = news.classify(it.get("headline"))
+        src = (it.get("source") or "").split("/")[-1]
+        meta = " | ".join(x for x in (it.get("created_at", ""), src) if x)
+        lines.append(f"\n{i}) {it.get('headline', '')[:200]}"
+                     + (f"\n   ({ar})" if ar else "")
+                     + (f"\n   🕒 {meta}" if meta else "")
+                     + f"\n   {NEWS_MOOD[direction]}")
+    return "\n".join(lines)
+
+
+def cb_news_sym(ctx, sym, refresh=False):
+    sym = (sym or "").upper()
+    if not re.fullmatch(r"[A-Z]{1,5}", sym):
+        return None
+    if refresh:
+        news_source.clear_cache()
+    items = news_source.get_news(sym, 72, 3)
+    chat.memory(ctx.user_id)["symbol"] = sym
+    rows = [[("🔄 تحديث", f"nwr:{sym}"), ("📰 أخبار الأسهم", "nwmenu")]]
+    if ctx.callback:
+        ctx.show(stock_news_text(sym, items), rows)
+    else:
+        ctx.reply(stock_news_text(sym, items), buttons=rows)
+    return None
+
+
+def cb_news_search(ctx, arg):
+    pending[ctx.user_id] = {"kind": "newssym", "ts": time.time()}
+    ctx.reply("🔍 اكتب اسم السهم أو رمزه (مثلاً: نتفلكس أو NFLX):", buttons=[[("↩️ إلغاء", "cancel")]])
+    return None
+
+
+def _news_sym_step(ctx):
+    pending.pop(ctx.user_id, None)
+    norm = chat.normalize(ctx.text)
+    sym = chat.find_symbol(norm, set(alp.MARKET))
+    if not sym:
+        raw = ctx.text.strip().upper().lstrip("$")
+        sym = raw if re.fullmatch(r"[A-Z]{1,5}", raw) else None
+    if not sym:
+        ctx.reply("ما عرفت السهم 🤔 اكتب رمزه بالإنجليزي مثل NFLX", buttons=[[("🔍 جرب مرة ثانية", "nwsearch")]])
+        return
+    cb_news_sym(ctx, sym)
+
+
+def cb_news_back(ctx, arg):
+    ctx.reply("رجعناك للقائمة 👇")  # a normal message re-sends the main keyboard
+    return None
+
+
 # ---------- admin (only ADMIN_TELEGRAM_IDS; everyone else gets the normal "unknown" reply) ----------
 
 def _fmt_day(ts):
@@ -3461,6 +3541,7 @@ BUTTON_ROUTES = [
     (BTN_B_BUY, lambda ctx: cmd_b_buy(ctx)), (BTN_B_BAL, lambda ctx: cmd_b_bal(ctx)),
     (BTN_B_HELP, lambda ctx: cmd_b_help(ctx)), (BTN_BEGINNER, lambda ctx: cmd_beginner(ctx)),
     (BTN_B_AUTO, lambda ctx: cmd_trade_for_me(ctx)), (BTN_BEAST_AUTO, lambda ctx: cmd_beast_auto(ctx)),
+    (BTN_NEWS, lambda ctx: cmd_news_menu(ctx)),
     (BTN_BEAST, lambda ctx: cmd_beast(ctx)),
     (BTN_FULL_AUTO, lambda ctx: cmd_full_auto(ctx)), (BTN_TODAY, lambda ctx: cmd_today(ctx)),
     (BTN_DIP, lambda ctx: cmd_dip(ctx)), (BTN_PCT, cmd_pct),
@@ -3512,6 +3593,9 @@ CALLBACKS = {
     "bno": lambda ctx, a: cb_beast_no(ctx, a), "calc": lambda ctx, a: cb_calc(ctx, a),
     "plan": lambda ctx, a: cb_plan(ctx, a),
     "tfm": lambda ctx, a: cb_trade_for_me(ctx, a), "bauto": lambda ctx, a: cb_beast_auto(ctx, a),
+    "nw": lambda ctx, a: cb_news_sym(ctx, a), "nwr": lambda ctx, a: cb_news_sym(ctx, a, refresh=True),
+    "nwmenu": lambda ctx, a: cmd_news_menu(ctx), "nwsearch": lambda ctx, a: cb_news_search(ctx, a),
+    "nwback": lambda ctx, a: cb_news_back(ctx, a),
 }
 
 COMMANDS = [("start", "القائمة الرئيسية"), ("cancel", "إلغاء")]
