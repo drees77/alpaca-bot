@@ -3108,7 +3108,7 @@ def cb_admin(ctx, arg):
         pending[ctx.user_id] = {"kind": "aikey", "ts": time.time()}
         ctx.reply("الصق مفتاح Claude (يبدأ بـ sk-ant-). بحذف رسالتك بعد ما أقرأها.", buttons=[[("↩️ إلغاء", "cancel")]])
     elif arg == "fh":
-        state = "من Render" if (os.environ.get("FINNHUB_API_KEY") or "").strip() else (
+        state = "من Render" if (os.environ.get("FINNHUB_KEY") or os.environ.get("FINNHUB_API_KEY") or "").strip() else (
             "محفوظ من البوت" if news_source.finnhub_key() else "مو محطوط")
         ctx.show(f"🗞️ مفتاح Finnhub: {state}\nمصدر الأخبار: Finnhub أول، وإذا وقف Google News RSS.\n"
                  "المفتاح مجاني من finnhub.io (Dashboard ← API Key).",

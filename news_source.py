@@ -1,6 +1,6 @@
 """Where the bot gets stock news (final order, per the owner):
 
-  1. Finnhub (primary)        - company news; needs FINNHUB_API_KEY (Render) or a key saved from /admin
+  1. Finnhub (primary)        - company news; needs FINNHUB_KEY (Render) or a key saved from /admin
   2. Google News RSS (backup) - https://news.google.com/rss/search?q=<SYMBOL>+stock
   3. Neither works            - [] -> the bot says «ما لقيت خبر اليوم» and carries on
 
@@ -27,7 +27,7 @@ _lock = threading.Lock()
 
 
 def finnhub_key():
-    env = (os.environ.get("FINNHUB_API_KEY") or "").strip()
+    env = (os.environ.get("FINNHUB_KEY") or os.environ.get("FINNHUB_API_KEY") or "").strip()
     if env:
         return env
     try:
