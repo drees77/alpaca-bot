@@ -1,13 +1,13 @@
-"""Arabic for news messages: headline in plain Arabic, a one-line meaning, and the mood.
+"""Arabic for news messages, free and without any key:
 
-  1. Claude (when a key is set): colloquial Saudi Arabic title + one-line meaning + mood
-  2. MyMemory free translation (no key): the title; meaning and mood come from news.classify
-  3. Both fail: the kind of news in Arabic (from news.classify) instead of the English title
+  1. MyMemory free API (https://api.mymemory.translated.net/get?q=...&langpair=en|ar)
+  2. Google Translate free endpoint (translate.googleapis.com, client=gtx) if MyMemory fails
+  3. Both fail: the English headline is shown as is, with the mood in Arabic. The bot never stops.
 
-Whatever comes back, Latin words are replaced or removed so the message is Arabic except stock tickers.
+The one-line meaning and the mood come from news.classify. Translated text has known English names
+mapped to Arabic. A service that answers «too many requests» is skipped for 30 minutes.
 Results are cached per headline.
 """
-import json
 import re
 import threading
 
@@ -15,7 +15,12 @@ import requests
 
 import news
 
+import time
+
 MYMEMORY_URL = "https://api.mymemory.translated.net/get"
+GOOGLE_URL = "https://translate.googleapis.com/translate_a/single"
+COOLDOWN = 1800
+_down_until = {}
 TIMEOUT = 8
 _cache = {}
 _lock = threading.Lock()
@@ -62,74 +67,70 @@ def arabic_only(text, keep=()):
     return re.sub(r"\s{2,}", " ", out).strip(" -–:|،,")
 
 
+def _check(name, r):
+    if r.status_code == 429:
+        _down_until[name] = time.time() + COOLDOWN
+    r.raise_for_status()
+
+
 def _mymemory(text):
     r = requests.get(MYMEMORY_URL, params={"q": text[:450], "langpair": "en|ar"}, timeout=TIMEOUT)
-    r.raise_for_status()
+    _check("mymemory", r)
     data = r.json() or {}
     out = ((data.get("responseData") or {}).get("translatedText") or "").strip()
-    if data.get("responseStatus") not in (200, "200") or not out or "MYMEMORY WARNING" in out.upper():
+    if str(data.get("responseStatus")) == "429" or "MYMEMORY WARNING" in out.upper():
+        _down_until["mymemory"] = time.time() + COOLDOWN
+        raise RuntimeError("mymemory quota")
+    if str(data.get("responseStatus")) != "200" or not out:
         raise RuntimeError("mymemory unavailable")
     return out
 
 
-def _claude(items, sym):
-    import ai
-    if not ai.enabled():
-        return None
-    heads = [it.get("headline", "") for it in items]
-    prompt = (f"ترجم عناوين الأخبار هذي عن سهم {sym} للعربي بالعامية السعودية البسيطة (مو ترجمة حرفية)، "
-              "ولكل عنوان اكتب سطر واحد قصير (أقل من 10 كلمات) يشرح وش صار، وحدد أثره على السهم: "
-              "positive أو negative أو neutral. لا تستخدم أي كلمة إنجليزية إلا رمز السهم. "
-              'رجّع JSON فقط بالشكل: [{"title": "...", "meaning": "...", "mood": "positive"}] بنفس ترتيب العناوين.\n'
-              + json.dumps(heads, ensure_ascii=False))
-    try:
-        resp = ai._get_client().beta.messages.create(
-            model=ai.MODEL, max_tokens=2000, betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-            output_config={"effort": "low"}, messages=[{"role": "user", "content": prompt}])
-        text = "".join(b.text for b in resp.content if b.type == "text")
-        data = json.loads(text[text.index("["): text.rindex("]") + 1])
-        if len(data) != len(items):
-            return None
-        mood = {"positive": 1, "negative": -1, "neutral": 0}
-        return [{"title": d.get("title", ""), "meaning": d.get("meaning", ""),
-                 "direction": mood.get(str(d.get("mood", "")).lower(), 0)} for d in data]
-    except Exception as e:
-        print(f"translate: claude failed: {type(e).__name__}")
-        return None
+def _google(text):
+    r = requests.get(GOOGLE_URL, params={"client": "gtx", "sl": "en", "tl": "ar", "dt": "t", "q": text[:450]},
+                     timeout=TIMEOUT, headers={"User-Agent": "Mozilla/5.0"})
+    _check("google", r)
+    data = r.json()
+    out = "".join(part[0] for part in (data[0] or []) if part and part[0]).strip()
+    if not out:
+        raise RuntimeError("google empty")
+    return out
+
+
+def translate_text(text):
+    """MyMemory -> Google Translate -> None. Never raises."""
+    for name, fn in (("mymemory", _mymemory), ("google", _google)):
+        if _down_until.get(name, 0) > time.time():
+            continue
+        try:
+            out = fn(text)
+            if re.search(r"[\u0600-\u06FF]", out):  # really Arabic
+                return out
+        except Exception as e:
+            print(f"translate: {name} failed: {type(e).__name__}")
+    return None
 
 
 def arabic_items(items, sym):
-    """[{title, meaning, direction}] in Arabic for each news item (same order)."""
+    """[{title, meaning, direction, translated}] for each news item (same order)."""
     keep = {sym}
-    todo = [it for it in items if it.get("headline") not in _cache]
-    if todo:
-        claude = _claude(todo, sym)
-        for i, it in enumerate(todo):
-            head = it.get("headline", "")
-            ar, direction, _ = news.classify(head)
-            if claude:
-                c = claude[i]
-                res = {"title": c["title"], "meaning": c["meaning"], "direction": c["direction"]}
-            else:
-                try:
-                    title = _mymemory(head)
-                except Exception as e:
-                    print(f"translate: mymemory failed: {type(e).__name__}")
-                    title = ""
-                res = {"title": title, "meaning": f"يعني {company_ar(sym) or 'الشركة'} {ar}" if ar
-                       else "خبر عام عن الشركة", "direction": direction}
-            with _lock:
-                _cache[head] = res
     out = []
     for it in items:
         head = it.get("headline", "")
-        res = dict(_cache.get(head) or {})
+        with _lock:
+            title_ar = _cache.get(head)
+        if title_ar is None:
+            title_ar = translate_text(head) or ""
+            if title_ar:
+                with _lock:
+                    _cache[head] = title_ar
         ar, direction, _ = news.classify(head)
-        title = arabic_only(res.get("title", ""), keep)
-        if len(title) < 6:  # translation missing or became empty after cleanup
-            title = f"{company_ar(sym) or 'الشركة'} {ar}" if ar else f"خبر جديد عن {company_ar(sym) or 'الشركة'}"
-        meaning = arabic_only(res.get("meaning", ""), keep) or "خبر عام عن الشركة"
-        out.append({"title": title, "meaning": meaning, "direction": res.get("direction", direction)})
+        title = arabic_only(title_ar, keep) if title_ar else ""
+        translated = len(title) >= 6
+        if not translated:
+            title = head  # translation failed: the English headline as is (mood stays Arabic)
+        meaning = f"يعني {company_ar(sym) or 'الشركة'} {ar}" if ar else "خبر عام عن الشركة"
+        out.append({"title": title, "meaning": meaning, "direction": direction, "translated": translated})
     return out
 
 

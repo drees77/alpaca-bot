@@ -2835,9 +2835,8 @@ def news_reply(ctx, sym):
     if not ua:
         return None
     items, _ = recent_news(ua, sym)
-    claude_text = claude_news_text(sym, items)
-    if not items or claude_text:
-        ctx.reply(news.explain(sym, items, claude_text and translate.arabic_only(claude_text, {sym})))
+    if not items:  # news translation is free only (no Claude): MyMemory -> Google Translate
+        ctx.reply(news.explain(sym, items))
         return None
     a = news.analyze(items)
     top = a["top"] or {"headline": items[0].get("headline", ""), "direction": 0}
@@ -3647,10 +3646,11 @@ def _news_selfcheck():
 
 
 def _translate_selfcheck():
-    try:
-        print(f"translate check: mymemory -> {translate._mymemory('Apple shares rise after strong iPhone sales')!r}")
-    except Exception as e:
-        print(f"translate check: mymemory failed: {type(e).__name__}: {str(e)[:80]}")
+    for name, fn in (("mymemory", translate._mymemory), ("google", translate._google)):
+        try:
+            print(f"translate check: {name} -> {fn('Apple shares rise after strong iPhone sales')!r}")
+        except Exception as e:
+            print(f"translate check: {name} failed: {type(e).__name__}: {str(e)[:80]}")
 
 
 threading.Thread(target=_news_selfcheck, daemon=True).start()
