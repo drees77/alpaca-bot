@@ -2274,14 +2274,16 @@ def market_events_once():
 # ---------- discipline: every entry passes the 5 checks first ----------
 
 def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", ind=None, verdict_value=None):
-    """Subscription gate -> price filter -> discipline gate -> open -> remember why/pattern."""
-    if not (is_admin(uid) or storage.is_subscribed(uid)):
-        raise trading.TradeError("يحتاج اشتراك فعّال")
+    """Discipline gate -> open -> remember why/pattern. The IBKR-only subscription gate and price
+    filter apply ONLY when the user's broker is IBKR; the Alpaca path is left exactly as it was."""
     u = storage.get_user(uid) or {}
-    price = float(p.get("entry") or 0)
-    if price > float(u.get("max_price_usd") or 300) or price < float(u.get("min_price_usd") or 1):
-        raise trading.TradeError(f"سعر {p['symbol']} خارج النطاق المسموح ({float(u.get('min_price_usd') or 1):g}-"
-                                 f"{float(u.get('max_price_usd') or 300):g}$)")
+    if (u.get("broker") or "alpaca") == "ibkr":   # new IBKR track only — never affects Alpaca
+        if not (is_admin(uid) or storage.is_subscribed(uid)):
+            raise trading.TradeError("يحتاج اشتراك فعّال")
+        price = float(p.get("entry") or 0)
+        if price > float(u.get("max_price_usd") or 300) or price < float(u.get("min_price_usd") or 1):
+            raise trading.TradeError(f"سعر {p['symbol']} خارج النطاق المسموح ({float(u.get('min_price_usd') or 1):g}-"
+                                     f"{float(u.get('max_price_usd') or 300):g}$)")
     ua = trading.user_client(uid, mode)
     if not ua:
         raise trading.TradeError("حسابك مو مربوط لهذا الوضع")
@@ -3181,10 +3183,11 @@ def cb_ibkr_back(ctx, arg):
 def broker_menu(ctx):
     u = storage.get_user(ctx.user_id) or {}
     broker = u.get("broker") or "alpaca"
-    text = (f"اختر السوق اللي تتداول فيه:\n"
-            f"🇺🇸 أمريكي (Alpaca){' ✅' if broker == 'alpaca' else ''}\n"
-            f"🇸🇦 سعودي (IBKR){' ✅' if broker == 'ibkr' else ''}")
-    rows = [[("🇺🇸 أمريكي - Alpaca", "broker:alpaca"), ("🇸🇦 سعودي - IBKR", "broker:ibkr")]]
+    text = ("اختر الحساب اللي تتداول فيه:\n"
+            f"{'✅ ' if broker == 'alpaca' else ''}Alpaca (أمريكي) — شغّال\n"
+            f"{'✅ ' if broker == 'ibkr' else ''}IBKR (سعودي) — قيد التجهيز\n\n"
+            "الحسابين منفصلين، وكل واحد له إعداداته لحاله.")
+    rows = [[("Alpaca", "broker:alpaca"), ("IBKR", "broker:ibkr")]]
     ctx.reply(text, buttons=rows) if not ctx.callback else ctx.show(text, rows)
     return None
 
