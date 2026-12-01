@@ -20,6 +20,7 @@ import chat
 import discipline
 import modes
 import news
+import news_source
 import picks
 import sim
 import smart
@@ -435,7 +436,7 @@ def intercept(ctx):
         pending.pop(ctx.user_id, None)
         ctx.reply("تم الإلغاء.")
         return True
-    typed_key = (state["kind"] == "aikey" or
+    typed_key = (state["kind"] in ("aikey", "fhkey") or
                  state["kind"] == "link" and (KEY_RE.match(ctx.text.strip()) or SECRET_RE.match(ctx.text.strip())))
     if ctx.text.startswith("/") or (not typed_key and tg.match(ctx.text, ROUTES)):
         pending.pop(ctx.user_id, None)  # pressed another button: leave the flow
@@ -444,6 +445,8 @@ def intercept(ctx):
         _link_step(ctx, state)
     elif state["kind"] == "aikey":
         _ai_key_step(ctx)
+    elif state["kind"] == "fhkey":
+        _fh_key_step(ctx)
     else:
         _typed_step(ctx, state)
     return True
@@ -2102,7 +2105,7 @@ def dip_block(ctx, d, equity, ua):
     p = draft_plan(ctx.user_id, sym)
     rise = "إيه، ممكن يرتفع" if d["action"] != "no" else "لا، الأغلب يكمل نزول"
     when = {"now": "الحين", "wait": f"انتظر لين ينزل لـ {both(entry)} (أمر محدد)", "no": "لا تشتري"}[d["action"]]
-    news = ua.news(sym, 2)
+    news = news_source.get_news(sym, 24, 2)
     head = (f"📉 {sym}\n"
             f"نزل {d['label']}: -{both(drop_usd)} ({d['change_pct']:.2f}%)\n"
             f"💵 سعره الحين: {both(d['now'])}\n{SEP}\n"
@@ -2585,7 +2588,7 @@ def beast_user(uid):
         if storage.signal_sent_recently(uid, key, 86400):
             continue
         storage.mark_signal(uid, key)
-        mood_key, mood = discipline.news_mood(ua.news(sym, 5))
+        mood_key, mood = discipline.news_mood(news_source.get_news(sym, 24, 5))
         price = ua.last_price(sym) or cand["price"]
         p = modes.beast_plan(sym, price, cand["ind"], equity, float(u["beast_amount_sar"] or 500))
         if p["qty"] <= 0:
@@ -2695,7 +2698,7 @@ def morning_news_text(uid, ua):
     spy = ua.daily_bars(["SPY"]).get("SPY") or []
     mkt = (float(spy[-1].close) / float(spy[-2].close) - 1) * 100 if len(spy) > 1 else 0
     mood = "طالع 🟢" if mkt > 0.3 else "نازل 🔴" if mkt < -0.3 else "هادي ⚪"
-    head = ua.news_general(1)
+    head = news_source.get_news(None, 24, 1)
     worst, worst_chg = None, 0
     for sym, b in ua.daily_bars(alp.MARKET).items():
         if len(b) > 1:
@@ -2704,7 +2707,7 @@ def morning_news_text(uid, ua):
                 worst, worst_chg = sym, chg
     return (f"☀️ صباح الخير {name}! رصيدك {bal}{ytxt}\n"
             f"📊 السوق أمس {mood} ({mkt:+.1f}%)\n"
-            f"📰 أهم خبر: {head[0]['headline'][:120] if head else 'ما فيه خبر كبير'}\n"
+            f"📰 أهم خبر: {head[0]['headline'][:120] if head else 'ما لقيت خبر اليوم'}\n"
             f"⚠️ انتبه من: {f'{worst} نزل {worst_chg:.1f}%' if worst else 'ما فيه سهم نازل بقوة'}")
 
 
@@ -2801,7 +2804,7 @@ def cb_beast_auto(ctx, arg):
 # ---------- news: «وش اخبار آبل»، «توقع آبل بكرة»، «اشتري الحين ولا انتظر» ----------
 
 def recent_news(ua, sym):
-    items = ua.news(sym, 10, hours=24)
+    items = news_source.get_news(sym, 24, 10)
     return items, news.analyze(items)
 
 
@@ -2910,7 +2913,7 @@ def news_alerts_once():
             _, _, chg, label = picks.today_change(b)
             if label != "اليوم" or abs(chg) < 3:
                 continue
-            items = ua.news(p.symbol, 5, hours=6)
+            items = news_source.get_news(p.symbol, 6, 5)
             a = news.analyze(items)
             top = a["top"]
             if not top or not top["strong"]:
@@ -3035,7 +3038,8 @@ def admin_summary():
 
 def admin_buttons():
     return [[("👥 المستخدمين", "adm:users"), ("💹 الأرباح", "adm:pnl")],
-            [("🔑 مفتاح Claude", "adm:key"), ("🔄 تحديث", "adm:home")]]
+            [("🔑 مفتاح Claude", "adm:key"), ("🗞️ مفتاح Finnhub", "adm:fh")],
+            [("🔄 تحديث", "adm:home")]]
 
 
 def cmd_admin(ctx):
@@ -3103,10 +3107,34 @@ def cb_admin(ctx, arg):
     elif arg == "keyset":
         pending[ctx.user_id] = {"kind": "aikey", "ts": time.time()}
         ctx.reply("الصق مفتاح Claude (يبدأ بـ sk-ant-). بحذف رسالتك بعد ما أقرأها.", buttons=[[("↩️ إلغاء", "cancel")]])
+    elif arg == "fh":
+        state = "من Render" if (os.environ.get("FINNHUB_API_KEY") or "").strip() else (
+            "محفوظ من البوت" if news_source.finnhub_key() else "مو محطوط")
+        ctx.show(f"🗞️ مفتاح Finnhub: {state}\nمصدر الأخبار: Finnhub أول، وإذا وقف Google News RSS.\n"
+                 "المفتاح مجاني من finnhub.io (Dashboard ← API Key).",
+                 [[("🔑 حط / غيّر مفتاح Finnhub", "adm:fhset")]] + back)
+    elif arg == "fhset":
+        pending[ctx.user_id] = {"kind": "fhkey", "ts": time.time()}
+        ctx.reply("الصق مفتاح Finnhub. بحذف رسالتك بعد ما أقرأها.", buttons=[[("↩️ إلغاء", "cancel")]])
     elif arg == "keydel":
         ai.remove_key()
         confirm(ctx, "تم حذف مفتاح Claude. محرك التحليل الحين: المحلل المدمج")
     return None
+
+
+def _fh_key_step(ctx):
+    pending.pop(ctx.user_id, None)
+    key = ctx.text.strip()
+    tg.delete_message(ctx.chat_id, ctx.message_id)
+    if not is_admin(ctx.user_id):
+        return
+    if not news_source.check_finnhub_key(key):
+        ctx.reply("❌ Finnhub رفض المفتاح أو ما قدرت أوصل له.", buttons=[[("🔁 جرب مرة ثانية", "adm:fhset")]])
+        return
+    storage.set_app_setting(news_source.KEY_SETTING, key, secret=True)
+    news_source.clear_cache()
+    print(f"admin: user {ctx.user_id} saved a Finnhub key")
+    confirm(ctx, "تم تفعيل Finnhub ✅ الأخبار الحين من Finnhub أول، وإذا وقف من Google News.")
 
 
 def _ai_key_step(ctx):
@@ -3490,6 +3518,19 @@ COMMANDS = [("start", "القائمة الرئيسية"), ("cancel", "إلغاء
 LEGACY_ROUTES = ROUTES
 
 tg.start_bot_thread(ROUTES, chat_reply, intercept, keyboard_for, COMMANDS, CALLBACKS)
+
+
+def _news_selfcheck():
+    for name, fn in (("finnhub", news_source._finnhub), ("google", news_source._google)):
+        try:
+            res = fn("AAPL", 72, 3)
+            print(f"news check: {name} -> {'no key' if res is None else f'{len(res)} items'}"
+                  + (f", latest: {res[0]['headline'][:60]!r}" if res else ""))
+        except Exception as e:
+            print(f"news check: {name} failed: {type(e).__name__}: {str(e)[:80]}")
+
+
+threading.Thread(target=_news_selfcheck, daemon=True).start()
 print("البوت اشتغل في الكلاود ✅")
 
 

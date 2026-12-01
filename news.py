@@ -57,14 +57,14 @@ def news_line(sym, a):
     if not top:
         if a["count"]:
             return f"📰 أخبار {sym} آخر 24 ساعة عادية، ما فيها شي يحرك السهم"
-        return "📰 ما فيه أخبار جديدة، هذا توقع من الحركة بس"
+        return "📰 ما لقيت خبر اليوم، هذا توقع من الحركة بس"
     return f"📰 آخر خبر: {sym} {top['arabic']}"
 
 
 def explain(sym, items, claude_text=None):
     """3 short lines about the latest news (Arabic). Claude's text when available."""
     if not items:
-        return f"📰 ما لقيت أخبار جديدة عن {sym} آخر 24 ساعة."
+        return f"📰 ما لقيت خبر اليوم عن {sym}."
     if claude_text:
         return f"📰 أخبار {sym}:\n{claude_text}"
     a = analyze(items)
