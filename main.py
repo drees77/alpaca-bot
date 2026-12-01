@@ -444,7 +444,7 @@ def intercept(ctx):
         pending.pop(ctx.user_id, None)
         ctx.reply("تم الإلغاء.")
         return True
-    typed_key = (state["kind"] in ("aikey", "fhkey", "newssym", "ibkrurl") or
+    typed_key = (state["kind"] in ("aikey", "fhkey", "newssym") or
                  state["kind"] == "link" and (KEY_RE.match(ctx.text.strip()) or SECRET_RE.match(ctx.text.strip())))
     if ctx.text.startswith("/") or (not typed_key and tg.match(ctx.text, ROUTES)):
         pending.pop(ctx.user_id, None)  # pressed another button: leave the flow
@@ -457,8 +457,6 @@ def intercept(ctx):
         _fh_key_step(ctx)
     elif state["kind"] == "newssym":
         _news_sym_step(ctx)
-    elif state["kind"] == "ibkrurl":
-        _ibkr_url_step(ctx)
     else:
         _typed_step(ctx, state)
     return True
@@ -3157,21 +3155,13 @@ def ibkr_menu(ctx):
         else:
             lines.append("🔴 ما قدرت أوصل لبوابتك الحين. تأكد إنها شغّالة.")
         rows = [[("🔄 تحقّق من الجلسة", "ibkr:check")], [("❌ الغاء الربط", "ibkr:unlink")], [("↩️ رجوع", "ibkrback")]]
-    elif ibkr_fleet.enabled():
-        lines.append("خطوات الربط (مرة وحدة):\n"
+    else:
+        lines.append("خطوات الربط (مرة وحدة، تلقائي بالكامل):\n"
                      "1) اضغط «اربط IBKR» — يجهّز لك رابط بوابتك الخاص تلقائياً\n"
                      "2) افتح الرابط وسجّل دخول IBKR فيه بنفسك (باسوردك ما يوصل البوت)\n"
-                     "3) ارجع واضغط «تحقّق من الجلسة»\n"
-                     "بعدها يشتغل تلقائياً.")
+                     "3) وافق 2FA، ارجع واضغط «تحقّق من الجلسة»\n"
+                     "بعدها يشتغل تلقائياً. ما تحتاج تلصق ولا تسوي أي شي بنفسك.")
         rows = [[("🔗 اربط IBKR", "ibkr:provision")],
-                [("📖 الشرح الكامل", "ibkr:help")],
-                [("↩️ رجوع", "ibkrback")]]
-    else:
-        lines.append("خطوات الربط (مرة وحدة):\n"
-                     "1) افتح رابط بوابتك وسجّل دخول IBKR فيه بنفسك (باسوردك ما يوصل البوت)\n"
-                     "2) ارجع هنا واضغط «اربط IBKR» والصق رابط بوابتك\n"
-                     "بعدها يشتغل تلقائياً.")
-        rows = [[("🔗 اربط IBKR", "ibkr:seturl")],
                 [("📖 الشرح الكامل", "ibkr:help")],
                 [("↩️ رجوع", "ibkrback")]]
     ctx.reply("\n".join(lines), buttons=rows) if not ctx.callback else ctx.show("\n".join(lines), rows)
@@ -3204,11 +3194,6 @@ def cb_ibkr(ctx, arg):
                   "2) وافق 2FA من جوالك، بعدين ارجع هنا واضغط «تحقّق من الجلسة».",
                   buttons=[[("🔄 تحقّق من الجلسة", "ibkr:check")], [("↩️ رجوع", "ibkrback")]])
         return None
-    if arg == "seturl":
-        pending[ctx.user_id] = {"kind": "ibkrurl", "ts": time.time()}
-        ctx.reply("الصق رابط بوابتك (مثل https://my-ibkr-gateway-xxxx.onrender.com):",
-                  buttons=[[("↩️ إلغاء", "cancel")]])
-        return None
     if arg == "check":
         st = ibkr_gateway.auth_status(storage.get_ibkr_token(ctx.user_id))
         if st.get("ok") and st.get("authenticated"):
@@ -3219,33 +3204,11 @@ def cb_ibkr(ctx, arg):
             ctx.reply("🔴 ما وصلت لبوابتك الحين. لو تكرّر، افتح رابطك وسجّل دخول IBKR من جديد.")
         return ibkr_menu(ctx)
     if arg == "help":
-        ctx.reply("📖 باختصار: افتح رابط بوابتك، سجّل دخول IBKR فيها بنفسك، "
-                  "بعدين الصق الرابط هنا مرة وحدة. البوت ما يشوف باسوردك ولا 2FA أبداً — "
-                  "يكلّم بوابتك بس. التفاصيل في ibkr-gateway/README.md.")
+        ctx.reply("📖 باختصار: اضغط «اربط IBKR» ويجهّز لك البوت رابط بوابتك الخاص تلقائياً. "
+                  "افتح الرابط، سجّل دخول IBKR فيه بنفسك ووافق 2FA، بعدين ارجع واضغط «تحقّق». "
+                  "البوت ما يشوف باسوردك ولا 2FA أبداً، وما يطلب منك تلصق أي شي.")
         return ibkr_menu(ctx)
     return ibkr_menu(ctx)
-
-
-def _ibkr_url_step(ctx):
-    pending.pop(ctx.user_id, None)
-    url = ctx.text.strip()
-    if not re.match(r"^https://[\w.-]+(\.onrender\.com|\.[\w.-]+)(:\d+)?/?$", url):
-        ctx.reply("الرابط لازم يبدأ بـ https:// ويكون رابط بوابتك. جرّب مرة ثانية.",
-                  buttons=[[("🔁 جرّب مرة ثانية", "ibkr:seturl")]])
-        return
-    ctx.reply("⏳ أتحقق من بوابتك...")
-    st = ibkr_gateway.auth_status(ibkr_gateway.pack(url))
-    if not st.get("ok"):
-        ctx.reply("🔴 ما قدرت أوصل للبوابة على هذا الرابط. تأكد إنها شغّالة والرابط صحيح.",
-                  buttons=[[("🔁 جرّب مرة ثانية", "ibkr:seturl")]])
-        return
-    storage.save_ibkr_token(ctx.user_id, ibkr_gateway.pack(url))  # encrypted (AES-256)
-    if st.get("authenticated"):
-        confirm(ctx, "✅ تم ربط بوابتك بنجاح! جلستك فعّالة. اختر حساب IBKR من «🇸🇦/🇺🇸 السوق».")
-    else:
-        confirm(ctx, "✅ حفظت رابط بوابتك مشفّر. بس جلستك مو فعّالة — افتح رابط بوابتك وسجّل دخول IBKR، "
-                     "بعدها اضغط «تحقّق من الجلسة».")
-    return None
 
 
 def cb_ibkr_back(ctx, arg):
