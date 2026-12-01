@@ -1,7 +1,6 @@
 # Render Blueprint for the Dr7 / Suleiman Telegram bot.
-# One Web Service that runs the bot. NO secret values live here — every key is read from the
-# service's Environment Variables (set them in the Render dashboard). All keys are marked
-# `sync: false`, so applying this Blueprint never overwrites values already set on the service.
+# One Web Service that runs the bot. Render يحمل BOT_TOKEN فقط. كل مفاتيح Alpaca و IBKR
+# تدخل داخل البوت نفسه لاحقاً، مو هنا في Render. المفتاح الوحيد sync: false حتى لا يُكتب فوقه.
 services:
   - type: web
     name: alpaca-bot
@@ -11,26 +10,6 @@ services:
     startCommand: python main.py
     healthCheckPath: /
     envVars:
-      # --- core (required) ---
+      # Render = BOT_TOKEN فقط. كل مفاتيح Alpaca و IBKR تدخل داخل البوت لاحقاً، مو هنا.
       - key: BOT_TOKEN          # Telegram bot token from @BotFather
-        sync: false
-      - key: DATABASE_URL       # Render Postgres connection string
-        sync: false
-      - key: ENCRYPTION_KEY     # encrypts each user's stored Alpaca keys
-        sync: false
-      - key: VAULT_KEY          # AES-256 key for IBKR gateway data
-        sync: false
-      - key: ADMIN_TELEGRAM_IDS # your Telegram id(s), admin panel
-        sync: false
-      # --- optional features ---
-      - key: ANTHROPIC_API_KEY  # Claude (smart analysis); optional
-        sync: false
-      - key: FINNHUB_KEY        # news source; optional
-        sync: false
-      # --- Alpaca globals (kept empty; the bot uses each user's own linked keys) ---
-      - key: APCA_API_KEY_ID
-        sync: false
-      - key: APCA_API_SECRET_KEY
-        sync: false
-      - key: APCA_API_BASE_URL
         sync: false

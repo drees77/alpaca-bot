@@ -8,5 +8,6 @@ services:
     plan: starter        # the gateway is a Java app; the free plan may be too small / sleeps
     healthCheckPath: /
     envVars:
-      - key: PORT
-        value: "5000"
+      # Render = BOT_TOKEN فقط. كل مفاتيح Alpaca و IBKR تدخل داخل البوت لاحقاً، مو هنا.
+      - key: BOT_TOKEN
+        sync: false
