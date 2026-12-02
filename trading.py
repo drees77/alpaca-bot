@@ -14,6 +14,7 @@ import threading
 import time
 
 import alpaca_service as alp
+import modes
 import storage
 from plan import both, fmt_qty, signed_both
 
@@ -276,8 +277,9 @@ def manage_user(uid, notify, notify_buttons):
         price = ua.last_price(trade["symbol"])
         qty = float(trade["qty"])
         entry = float(trade["entry_price"])
-        # Trades the bot opened by itself (AUTO, «ادخل لي فيه تلقائي») are also sold by itself.
-        auto = user_auto or (trade["source"] or "").startswith("auto")
+        # Trades the bot opened by itself (AUTO, «ادخل لي فيه»، أو مهارة أوتو مثل المضاربة)
+        # are also sold by itself. الوقف دايماً يُنفَّذ للحماية مهما كان الوضع.
+        auto = user_auto or modes.auto_managed(user, trade["source"])
         t1 = float(trade["target1"])
         if not trade["t1_hit"] and entry < price < t1 and price >= entry + 0.75 * (t1 - entry) \
                 and not storage.signal_sent_recently(uid, f"near:{trade['id']}", 86400):

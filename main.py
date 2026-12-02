@@ -2282,9 +2282,8 @@ def market_events_once():
 # الخطوة 2 — ربط بوابة MANUAL/AUTO بنقطة التنفيذ الوحيدة (guarded_open).
 # مصدر كل دخول تلقائي -> المهارة اللي يتبع لها، عشان نسأل modes.may_autotrade.
 # (الحيتان/الذهب/المضاربة تنربط بمصادرها في الخطوة 3؛ هنا المسار العام فقط.)
-AUTO_SOURCE_SKILL = {"auto": "best_stock", "autopick": "best_ai", "auto-beast": "scalp",
-                     "whale": "whales", "scalp": "scalp"}
-# ملاحظة: الذهب والنفط = IBKR فقط، و IBKR مو مربوط للتداول بعد، فما نبنيها على Alpaca.
+# مصدر واحد للخريطة (نفسه يستخدمه trading.py لإدارة الخروج) — الذهب = IBKR فقط، غير مبني.
+AUTO_SOURCE_SKILL = modes.SKILL_BY_SOURCE
 ALERT_ONLY = "تنبيه فقط — التداول التلقائي موقف"   # علامة داخلية: البوت نبّه وما نفّذ
 
 

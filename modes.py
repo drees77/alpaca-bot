@@ -358,3 +358,27 @@ def mode_header(user):
     if autos:
         return "الوضع الحالي: MANUAL 🔔 (أوتو: " + "، ".join(autos) + ")"
     return "الوضع الحالي: MANUAL 🔔"
+
+
+# مصدر واحد: مصدر كل دخول -> المهارة اللي يتبع لها (يستخدمه كل من البوابة وإدارة الخروج).
+# الذهب = IBKR فقط، غير مبني بعد. "manual" مو هنا (دخول يدوي بحت).
+SKILL_BY_SOURCE = {
+    "auto": "best_stock",
+    "autopick": "best_ai",
+    "auto-beast": "scalp",
+    "whale": "whales",
+    "scalp": "scalp",
+}
+
+
+def auto_managed(user, source):
+    """هل الصفقة تُدار تلقائياً (البوت يبيع لحاله على الأهداف/الوقف)؟
+
+    نعم لو: مصدرها تلقائي قديم (يبدأ بـ auto)، أو مهارة أوتو عند هذا المستخدم
+    (مثلاً مضاربة والمضاربة AUTO). غير كذا = تنبيه فقط عند الأهداف (الوقف دايماً
+    يُنفَّذ للحماية مهما كان)."""
+    source = source or ""
+    if source.startswith("auto"):
+        return True
+    skill = SKILL_BY_SOURCE.get(source)
+    return bool(skill) and may_autotrade(user, skill)
