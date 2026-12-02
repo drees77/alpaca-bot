@@ -1529,7 +1529,8 @@ def cb_buy_ok(ctx, sym):
         return "افتح السهم من جديد (📈) عشان أجهز الخطة."
     try:
         guarded_open(ctx.user_id, mode_of(ctx.user_id), p, "manual", notify,
-                     market_price=drafts[(ctx.user_id, sym)].get("market"), reason="طلبك اليدوي حسب الخطة")
+                     market_price=drafts[(ctx.user_id, sym)].get("market"), reason="طلبك اليدوي حسب الخطة",
+                     user_initiated=True)
     except alp.AuthError:
         return keys_rejected(ctx)
     except trading.TradeError as e:
@@ -1887,7 +1888,7 @@ def make_proposal(uid, sym, entry, equity, market, why, conf=None, delay=PROPOSA
                                         [("🔄 غير السهم", f"pskip:{sym}"), ("❌ لا تدخل", f"pno:{sym}")]])
 
 
-def execute_proposal(uid):
+def execute_proposal(uid, user_initiated=False):
     prop = proposals.pop(uid, None)
     if not prop:
         return
@@ -1898,10 +1899,10 @@ def execute_proposal(uid):
     mode = mode_of(uid)
     try:
         guarded_open(uid, mode, p, prop["source"], notify, market_price=drafts[(uid, sym)].get("market"),
-                     reason=prop.get("why") or "فرصة من سليمان حسب نسبك")
+                     reason=prop.get("why") or "فرصة من سليمان حسب نسبك", user_initiated=user_initiated)
         drafts.pop((uid, sym), None)
     except trading.TradeError as e:
-        if "منعت" in str(e):
+        if "منعت" in str(e) or ALERT_ONLY in str(e):
             return  # the gate already told the user why
         if "مقفل" in str(e):
             prop["due"] = time.time() + 60
@@ -1926,7 +1927,7 @@ def cb_prop_go(ctx, sym):
     if not prop or prop["symbol"] != sym:
         proposals[ctx.user_id] = {"symbol": sym, "due": 0, "source": "auto"}
     proposals[ctx.user_id]["due"] = 0
-    execute_proposal(ctx.user_id)
+    execute_proposal(ctx.user_id, user_initiated=True)   # المستخدم ضغط «ادخل الحين»
     return None
 
 
@@ -2096,7 +2097,7 @@ def cb_pick(ctx, sym):
         ctx.reply(f"👍 تمام، السوق مقفل الحين. بدخل لك {sym} أول ما يفتح، وأبيع لحالي على الأهداف والوقف.\n"
                   "تقدر تعدّل السعر والوقف والهدف قبلها من الأزرار.", buttons=plan_buttons(sym))
         return None
-    execute_proposal(ctx.user_id)
+    execute_proposal(ctx.user_id, user_initiated=True)   # المستخدم ضغط «ادخل لي فيه»
     return None
 
 
@@ -2275,10 +2276,32 @@ def market_events_once():
 
 # ---------- discipline: every entry passes the 5 checks first ----------
 
-def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", ind=None, verdict_value=None):
+# الخطوة 2 — ربط بوابة MANUAL/AUTO بنقطة التنفيذ الوحيدة (guarded_open).
+# مصدر كل دخول تلقائي -> المهارة اللي يتبع لها، عشان نسأل modes.may_autotrade.
+# (الحيتان/الذهب/المضاربة تنربط بمصادرها في الخطوة 3؛ هنا المسار العام فقط.)
+AUTO_SOURCE_SKILL = {"auto": "best_stock", "autopick": "best_ai", "auto-beast": "scalp"}
+ALERT_ONLY = "تنبيه فقط — التداول التلقائي موقف"   # علامة داخلية: البوت نبّه وما نفّذ
+
+
+def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", ind=None, verdict_value=None,
+                 user_initiated=False):
     """Discipline gate -> open -> remember why/pattern. The IBKR-only subscription gate and price
-    filter apply ONLY when the user's broker is IBKR; the Alpaca path is left exactly as it was."""
+    filter apply ONLY when the user's broker is IBKR; the Alpaca path is left exactly as it was.
+
+    بوابة MANUAL/AUTO (الخطوة 2): لو الدخول تلقائي (من البوت) وما المهارة AUTO ولا التداول
+    التلقائي شغّال، البوت ينبّه فقط وما ينفّذ. الدخول اللي يطلبه المستخدم بنفسه
+    (user_initiated=True، مثل زر «ادخل» أو «ادخل لي فيه») يمر دايماً."""
     u = storage.get_user(uid) or {}
+    if not user_initiated:
+        skill = AUTO_SOURCE_SKILL.get(source)
+        # auto_trade = مفتاح الأوتو العام الموجود أصلاً (زر التداول الكامل يشغّله لكل المهارات).
+        auto_ok = bool(u.get("auto_trade")) or (skill is not None and modes.may_autotrade(u, skill))
+        if skill is not None and not auto_ok:
+            print(f"gate: user {uid} alert-only {p['symbol']} ({source})")
+            notify_fn(uid, modes.mode_header(u) + "\n"
+                      f"🔔 لقيت فرصة في {p['symbol']} ({modes.SKILL_AR.get(skill, skill)}) بس التداول التلقائي موقف — "
+                      "تنبيه فقط، ما دخلت.\nلو تبي أدخلها اضغط «✅ ادخل الحين»، أو شغّل «🤖 تداول تلقائي كامل».")
+            raise trading.TradeError(ALERT_ONLY)
     if (u.get("broker") or "alpaca") == "ibkr":   # new IBKR track only — never affects Alpaca
         if not (is_admin(uid) or storage.is_subscribed(uid)):
             raise trading.TradeError("يحتاج اشتراك فعّال")
@@ -2634,7 +2657,8 @@ def cb_beast_go(ctx, sym):
         return "الفرصة راحت أو انتهت ⏳"
     try:
         guarded_open(ctx.user_id, mode_of(ctx.user_id), offer["plan"], "auto-beast", notify,
-                     market_price=offer["price"], reason=offer["reason"], ind=offer["ind"])
+                     market_price=offer["price"], reason=offer["reason"], ind=offer["ind"],
+                     user_initiated=True)   # المستخدم ضغط «موافق» على فرصة الوحش
     except trading.TradeError as e:
         return f"❌ ما دخلت: {e}"
     except alp.AuthError:
