@@ -2279,7 +2279,9 @@ def market_events_once():
 # الخطوة 2 — ربط بوابة MANUAL/AUTO بنقطة التنفيذ الوحيدة (guarded_open).
 # مصدر كل دخول تلقائي -> المهارة اللي يتبع لها، عشان نسأل modes.may_autotrade.
 # (الحيتان/الذهب/المضاربة تنربط بمصادرها في الخطوة 3؛ هنا المسار العام فقط.)
-AUTO_SOURCE_SKILL = {"auto": "best_stock", "autopick": "best_ai", "auto-beast": "scalp"}
+AUTO_SOURCE_SKILL = {"auto": "best_stock", "autopick": "best_ai", "auto-beast": "scalp",
+                     "whale": "whales", "scalp": "scalp"}
+# ملاحظة: الذهب والنفط = IBKR فقط، و IBKR مو مربوط للتداول بعد، فما نبنيها على Alpaca.
 ALERT_ONLY = "تنبيه فقط — التداول التلقائي موقف"   # علامة داخلية: البوت نبّه وما نفّذ
 
 
@@ -2324,6 +2326,144 @@ def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", 
     storage.update_trade(tid, reason=(reason or "")[:300],
                          tags=",".join(discipline.tags_for(ind, source, verdict_value)))
     return tid
+
+
+# ---------- الخطوة 3: مهارات الحيتان / المضاربة (Alpaca فقط) ----------
+# الذهب والنفط = IBKR فقط، و IBKR مو مربوط للتداول بعد → ما نبنيها (لا على Alpaca ولا وهمية).
+BTN_WHALES = "🐋 الحيتان"
+BTN_SCALP = "⚡ مضاربة سريعة"
+
+
+def _today_trades(uid, mode):
+    """صفقات اليوم (مفتوحة + مقفلة) — لحساب حدود المضاربة اليومية."""
+    start = time.time() - time.time() % 86400
+    try:
+        return list(storage.open_trades(uid, mode)) + list(storage.closed_trades(uid, mode, since=start))
+    except Exception:
+        return []
+
+
+def _skill_toggle_row(u, skill):
+    """زر «أوتو»/«عني» لكل مهارة."""
+    if modes.full_auto_on(u):
+        return [("🤖 التداول التلقائي الكامل شغّال", "fa:")]
+    if modes.skill_auto_on(u, skill):
+        return [(f"🔔 رجّع {modes.SKILL_AR[skill]} عني", f"skauto:{skill}:off")]
+    return [(f"🤖 خلّ {modes.SKILL_AR[skill]} أوتو", f"skauto:{skill}:on")]
+
+
+def offer_skill(uid, skill, source, sym, entry, equity, market, why, overrides=None, amount_sar=None):
+    """يعرض فرصة مهارة ويحترم عني/أوتو:
+      • أوتو (أو تداول كامل): اقتراح يدخل لحاله بعد المهلة (البوابة بتمر).
+      • عني (MANUAL): تنبيه فقط مع زر «✅ ادخل الحين» — ما يدخل إلا لو ضغطت.
+    يحافظ على خطة المهارة (overrides) مثل وقف/هدف المضاربة الضيّقين."""
+    u = storage.get_user(uid)
+    if skill == "scalp" and modes.may_autotrade(u, skill):
+        n, losses = modes.scalp_today(_today_trades(uid, mode_of(uid)))
+        if n >= modes.SCALP_MAX_TRADES or losses >= modes.SCALP_MAX_LOSSES:
+            notify(uid, f"⚡ خلصت حد المضاربة اليوم ({n} صفقات، {losses} خسارة). أوقف المضاربة لليوم حماية لك 💪")
+            return
+    new_draft(uid, sym, entry, equity, market)
+    d = drafts[(uid, sym)]
+    d["amount_sar"] = amount_sar if amount_sar is not None else capped_amount_sar(uid, equity)
+    if overrides:
+        d["overrides"] = dict(overrides)
+    p = draft_plan(uid, sym)
+    if not p:
+        return
+    head = modes.mode_header(u) + f"\n{modes.SKILL_AR[skill]}: فرصة في {sym}\nليش: {why}\n{SEP}\n" + plan_text(p)
+    if modes.may_autotrade(u, skill):
+        mins = max(1, PROPOSAL_DELAY // 60)
+        proposals[uid] = {"symbol": sym, "due": time.time() + PROPOSAL_DELAY, "source": source, "why": why}
+        notify(uid, f"🤖 {head}\n(بدخل لحالي بعد {mins} دقيقة لو ما وقفتني)",
+               buttons=plan_buttons(sym) + [[("✅ ادخل الحين", f"pgo:{sym}"), ("⏸️ انتظر ساعة", "fa:pause1h")],
+                                            [("🔄 غيّر السهم", f"pskip:{sym}"), ("❌ لا تدخل", f"pno:{sym}")]])
+    else:
+        notify(uid, f"🔔 {head}\n(تنبيه فقط — أنت تقرر)",
+               buttons=plan_buttons(sym) + [[("✅ ادخل الحين", f"pgo:{sym}")],
+                                            [("🔄 غيّر السهم", f"pskip:{sym}"), ("❌ تجاهل", f"pno:{sym}")],
+                                            _skill_toggle_row(u, skill)])
+
+
+def cmd_whales(ctx):
+    """🐋 الحيتان: أسهم عليها قفزة حجم ضخمة اليوم (تقدير سيولة من بيانات Alpaca الحقيقية)."""
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    u = storage.get_user(ctx.user_id)
+    ctx.reply(modes.mode_header(u) + "\n🐋 أدوّر على سيولة ضخمة دخلت الأسهم اليوم...")
+    ctx.typing()
+    try:
+        cands = modes.whale_scan(ua)
+        equity = _equity(ua)
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    if not cands:
+        ctx.reply("🐋 ما فيه سهم عليه سيولة ضخمة واضحة الحين. أراقب وأنبهك أول ما يتحرك حوت.\n"
+                  "(أرصد قفزات حجم التداول الحقيقية، مو تتبّع مؤسسات — Alpaca ما يوفّره للتجزئة.)",
+                  buttons=[_skill_toggle_row(u, "whales")])
+        return None
+    lines = ["🐋 سيولة ضخمة دخلت الأسهم التالية اليوم:"]
+    for c in cands:
+        lines.append(f"• {c['symbol']}: {c['change_pct']:+.1f}% وحجم {c['vol']:.1f}× المعتاد")
+    lines.append("(تقدير من حجم التداول الحقيقي، مو تتبّع مؤسسات)")
+    ctx.reply("\n".join(lines))
+    top = cands[0]
+    why = f"سيولة ضخمة {top['vol']:.1f}× المعتاد مع صعود {top['change_pct']:+.1f}% اليوم"
+    offer_skill(ctx.user_id, "whales", "whale", top["symbol"], top["price"], equity, top["price"], why)
+    return None
+
+
+def cmd_scalp(ctx):
+    """⚡ مضاربة سريعة: زخم يومي بهدف ~1.5% ووقف 0.5%، وحد يومي 3 صفقات / خسارتين."""
+    ua = user_alpaca(ctx)
+    if not ua:
+        return None
+    uid = ctx.user_id
+    u = storage.get_user(uid)
+    mode = mode_of(uid)
+    n, losses = modes.scalp_today(_today_trades(uid, mode))
+    if n >= modes.SCALP_MAX_TRADES or losses >= modes.SCALP_MAX_LOSSES:
+        ctx.reply(f"⚡ خلصت حد المضاربة اليوم ({n} صفقات، {losses} خسارة). نوقف لليوم حماية لك، نرجع بكرة 💪")
+        return None
+    ctx.reply(modes.mode_header(u) +
+              f"\n⚡ أدوّر فرص مضاربة سريعة (هدف ~{modes.SCALP_TP_PCT:g}% ووقف {modes.SCALP_SL_PCT:g}%)...")
+    ctx.typing()
+    try:
+        cands = modes.scalp_scan(ua)
+        equity = _equity(ua)
+    except alp.AuthError:
+        return keys_rejected(ctx)
+    if not cands:
+        ctx.reply("⚡ ما فيه فرصة مضاربة واضحة الحين (ما فيه زخم + حجم كافي). أراقب وأنبهك.",
+                  buttons=[_skill_toggle_row(u, "scalp")])
+        return None
+    top = cands[0]
+    amount = capped_amount_sar(uid, equity)
+    p = modes.scalp_plan(top["symbol"], top["price"], amount)
+    why = f"زخم قوي {top['change_pct']:+.1f}% وحجم {top['vol']:.1f}× المعتاد — مضاربة سريعة"
+    ctx.reply(f"⚡ أفضل فرصة مضاربة: {top['symbol']} ({top['change_pct']:+.1f}% اليوم)",
+              buttons=[_skill_toggle_row(u, "scalp")])
+    offer_skill(uid, "scalp", "scalp", top["symbol"], top["price"], equity, top["price"], why,
+                overrides={"stop": p["stop"], "target1": p["target1"], "target2": p["target2"]},
+                amount_sar=amount)
+    return None
+
+
+def cb_skill_auto(ctx, arg):
+    """تبديل أوتو/عني لمهارة وحدة (الحيتان/الذهب/المضاربة ...)."""
+    skill, _, state = arg.partition(":")
+    if skill not in modes.SKILLS:
+        return None
+    on = state == "on"
+    storage.set_setting(ctx.user_id, "auto_" + skill, 1 if on else 0)
+    u = storage.get_user(ctx.user_id)
+    name = modes.SKILL_AR.get(skill, skill)
+    if on:
+        confirm(ctx, f"🤖 تمام، {name} صار أوتو — أدخل لحالي أول ما تجي فرصة.\n{modes.mode_header(u)}")
+    else:
+        confirm(ctx, f"🔔 تمام، {name} رجع عني — أنبهك بس وأنت تقرر.\n{modes.mode_header(u)}")
+    return None
 
 
 # ---------- 🌱 وضع المبتدئين ----------

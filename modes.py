@@ -159,6 +159,75 @@ HYPE_LOSS = "اليوم مو يومنا، خسرنا {}. بكرة نعوض، ل�
 
 
 # ============================================================================
+# الخطوة 3 — مهارات الحيتان / المضاربة (Alpaca فقط)
+#
+# ببيانات Alpaca الحقيقية (أسعار + أحجام يومية). صدق وشفافية:
+#   • «الحيتان»: Alpaca للتجزئة ما يعطينا تدفّق أوامر المؤسسات ولا الدارك بوول،
+#     فما نقدر نرصد حوت حقيقي. اللي نرصده: قفزة حجم تداول ضخمة (vs المعدل) مع
+#     حركة سعر مؤكدة = «سيولة ضخمة دخلت». تقدير من الحجم، مو تتبّع مؤسسات.
+#   • «المضاربة»: نفس محرّك الزخم اليومي (beast_scan) بهدف/وقف ضيّقين وحدود يومية.
+#   • «الذهب والدولار والنفط» = IBKR فقط، و IBKR مو مربوط للتداول بعد → غير مبنية.
+# التنفيذ التلقائي لأي منها يمرّ من may_autotrade (MANUAL = تنبيه فقط).
+# ============================================================================
+
+# ---------- 🐋 الحيتان ----------
+WHALE_VOL_X = 3.0        # حجم التداول 3× المعتاد على الأقل
+WHALE_MIN_CHG = 1.5      # تحرّك اليوم 1.5%+ (صعوداً)
+
+
+def whale_scan(ua, exclude=()):
+    """أسهم عليها قفزة حجم ضخمة اليوم مع تحرّك سعر واضح (تقدير سيولة، مو تتبّع مؤسسات)."""
+    bars = ua.daily_bars(picks.alp.MARKET)
+    out = []
+    for sym, b in bars.items():
+        if sym in exclude or len(b) < 30:
+            continue
+        prev, now, chg, label = picks.today_change(b)
+        ind = picks.alp.indicators(b)
+        if not ind or label != "اليوم":
+            continue
+        volx = ind["volume_vs_20d_avg"]
+        if volx >= WHALE_VOL_X and chg >= WHALE_MIN_CHG:
+            ind["symbol"] = sym
+            out.append({"symbol": sym, "change_pct": chg, "vol": volx, "ind": ind, "price": now,
+                        "score": volx * chg})
+    out.sort(key=lambda d: -d["score"])
+    return out[:3]
+
+
+# ملاحظة: «الذهب والدولار والنفط» = IBKR فقط. IBKR مو مربوط للتداول بعد،
+# فما نبني هالمهارة (لا على Alpaca ولا وهمية) — تنتظر ربط IBKR الحقيقي.
+
+
+# ---------- ⚡ المضاربة ----------
+SCALP_TP_PCT = 1.5       # الهدف 1-2%
+SCALP_SL_PCT = 0.5       # الوقف 0.5%
+SCALP_MAX_TRADES = 3     # 3 صفقات مضاربة كحد أقصى في اليوم
+SCALP_MAX_LOSSES = 2     # خسارتين -> وقف المضاربة اليوم
+
+
+def scalp_scan(ua, exclude=()):
+    """نفس محرّك الزخم اليومي، بس للمضاربة السريعة."""
+    return beast_scan(ua, exclude)
+
+
+def scalp_plan(sym, price, amount_sar):
+    """خطة مضاربة: هدف ~1.5% ووقف 0.5% (دخول وخروج سريع)."""
+    target = price * (1 + SCALP_TP_PCT / 100)
+    p = make_plan(sym, price, amount_sar, SCALP_SL_PCT, SCALP_TP_PCT, target1=target, target2=target)
+    p["tp_pct"] = SCALP_TP_PCT
+    return p
+
+
+def scalp_today(trades_today):
+    """(عدد صفقات المضاربة اليوم، عدد الخسائر) — للحد اليومي 3 صفقات / خسارتين."""
+    sc = [t for t in trades_today if "scalp" in (t.get("source") or "")]
+    closed = [t for t in sc if t["status"] == "closed"]
+    losses = sum(1 for t in closed if float(t["realized_pnl"] or 0) < 0)
+    return len(sc), losses
+
+
+# ============================================================================
 # الخطوة 1 — بوابة القرار المركزية: MANUAL = تنبيه فقط، لا تنفيذ تلقائي
 #
 # قاعدة واحدة لكل المهارات:
