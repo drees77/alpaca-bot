@@ -142,6 +142,7 @@ def keyboard_for(uid):
     mode = u.get("mode") or "paper"
     return [
         [BTN_FULL_AUTO],
+        [BTN_STATUS, BTN_KILL],
         [BTN_WHALES, BTN_SCALP],
         [BTN_TODAY, BTN_DIP],
         [BTN_AI, BTN_BEST],
@@ -1903,8 +1904,9 @@ def execute_proposal(uid, user_initiated=False):
                      reason=prop.get("why") or "فرصة من سليمان حسب نسبك", user_initiated=user_initiated)
         drafts.pop((uid, sym), None)
     except trading.TradeError as e:
-        if "منعت" in str(e) or ALERT_ONLY in str(e):
-            return  # the gate already told the user why
+        msg = str(e)
+        if ("منعت" in msg or ALERT_ONLY in msg or "موقوف" in msg or "سقف المخاطرة" in msg):
+            return  # the gate/halt/risk-cap already told the user why
         if "مقفل" in str(e):
             prop["due"] = time.time() + 60
             proposals[uid] = prop  # wait for the market to open
@@ -2295,6 +2297,11 @@ def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", 
     التلقائي شغّال، البوت ينبّه فقط وما ينفّذ. الدخول اللي يطلبه المستخدم بنفسه
     (user_initiated=True، مثل زر «ادخل» أو «ادخل لي فيه») يمر دايماً."""
     u = storage.get_user(uid) or {}
+    # الخطوة 5: Kill Switch — يوقف كل دخول جديد (تلقائي + يدوي) لين يُلغى.
+    if u.get("halted"):
+        print(f"halt: user {uid} blocked {p['symbol']} ({source})")
+        notify_fn(uid, f"🛑 {p['symbol']}: التداول موقوف (Kill Switch). ما بأدخل أي صفقة لين تلغي الإيقاف من «📊 الحالة».")
+        raise trading.TradeError("التداول موقوف — Kill Switch")
     if not user_initiated:
         skill = AUTO_SOURCE_SKILL.get(source)
         # auto_trade = مفتاح الأوتو العام الموجود أصلاً (زر التداول الكامل يشغّله لكل المهارات).
@@ -2316,9 +2323,13 @@ def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", 
     if not ua:
         raise trading.TradeError("حسابك مو مربوط لهذا الوضع")
     equity = _equity(ua)
-    # الخطوة 4: سقف خسارة موحّد لكل صفقة من أي مهارة — يُصغّر الكمية فقط (ما يكبّرها).
+    # الخطوة 4: سقف خسارة موحّد لكل صفقة. الخطوة 5: أول صفقة Live تجريبية صغيرة.
     cap_pct = float(u.get("risk_cap_pct") or modes.RISK_CAP_PCT_DEFAULT)
     capped = modes.risk_capped_qty(p.get("qty"), p.get("entry"), p.get("stop"), equity, cap_pct)
+    probation = bool(mode == "live" and u.get("live_probation"))
+    if probation:
+        capped = modes.probation_qty(capped, p.get("entry"),
+                                     float(u.get("live_test_sar") or modes.LIVE_TEST_SAR), SAR_RATE)
     if capped <= 0:
         notify_fn(uid, f"🛡️ ما دخلت {p['symbol']}: الوقف بعيد وخسارته تتجاوز سقف {cap_pct:g}% من رصيدك "
                        "حتى بأصغر كمية. قرّب الوقف أو اختر سهم ثاني.")
@@ -2327,9 +2338,10 @@ def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", 
         old_qty = float(p["qty"])
         p = make_plan(p["symbol"], p["entry"], 0, 0, 0, qty=capped, stop=p["stop"],
                       target1=p["target1"], target2=p["target2"], equity=equity)
-        print(f"riskcap: user {uid} {p['symbol']} qty {old_qty:g}->{capped:g} (cap {cap_pct:g}%)")
-        notify_fn(uid, f"🛡️ صغّرت كمية {p['symbol']} عشان الخسارة لو ضرب الوقف تبقى تحت سقف {cap_pct:g}% من رصيدك "
-                       f"(أقصى خسارة ≈ {both(p['risk_usd'])}).")
+        print(f"riskcap: user {uid} {p['symbol']} qty {old_qty:g}->{capped:g} (cap {cap_pct:g}%, probation={probation})")
+        why_small = ("صفقة تجربة صغيرة أول Live، و" if probation else "")
+        notify_fn(uid, f"🛡️ صغّرت كمية {p['symbol']} ({why_small}الخسارة لو ضرب الوقف تبقى تحت سقف {cap_pct:g}% من رصيدك) "
+                       f"— أقصى خسارة ≈ {both(p['risk_usd'])}.")
     positions = ua.positions()
     ok, checks = discipline.gate(uid, mode, p, equity, positions, ind=ind, verdict_value=verdict_value,
                                  source=source, reason=reason or "خطة")
@@ -2340,6 +2352,9 @@ def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", 
     tid = trading.open_trade(uid, mode, p, source, notify_fn, market_price=market_price)
     storage.update_trade(tid, reason=(reason or "")[:300],
                          tags=",".join(discipline.tags_for(ind, source, verdict_value)))
+    if probation:   # الخطوة 5: نجحت صفقة التجربة الأولى في Live -> نرجع للمبلغ العادي للصفقات الجاية
+        storage.set_setting(uid, "live_probation", 0)
+        notify_fn(uid, "✅ تمت صفقة التجربة الأولى في Live. الصفقات الجاية بتكون بمبلغك العادي حسب نسبك.")
     return tid
 
 
@@ -2347,6 +2362,10 @@ def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", 
 # الذهب والنفط = IBKR فقط، و IBKR مو مربوط للتداول بعد → ما نبنيها (لا على Alpaca ولا وهمية).
 BTN_WHALES = "🐋 الحيتان"
 BTN_SCALP = "⚡ مضاربة سريعة"
+# ---------- الخطوة 5: أزرار التحكّم من التلجرام ----------
+BTN_STATUS = "📊 الحالة"
+BTN_KILL = "🛑 إيقاف الكل (Kill)"
+BTN_LIVE = "🔴 تشغيل Live"
 
 
 def _today_trades(uid, mode):
@@ -2479,6 +2498,127 @@ def cb_skill_auto(ctx, arg):
     else:
         confirm(ctx, f"🔔 تمام، {name} رجع عني — أنبهك بس وأنت تقرر.\n{modes.mode_header(u)}")
     return None
+
+
+# ---------- الخطوة 5: تحكّم التلجرام (الحالة / Kill / تشغيل Live) ----------
+def _status_controls_row(u):
+    if u.get("halted"):
+        return [("▶️ ألغِ الإيقاف", "unkill"), ("📊 تحديث", "status")]
+    return [(BTN_KILL, "kill"), ("📊 تحديث", "status")]
+
+
+def cmd_status(ctx):
+    """📊 الحالة: شغّال/موقوف، الوضع، الرصيد، الصفقات المفتوحة."""
+    uid = ctx.user_id
+    u = storage.get_user(uid)
+    if not u:
+        return None
+    mode = u["mode"]
+    halted = bool(u.get("halted"))
+    auto_on = bool(u.get("full_auto") or u.get("auto_trade"))
+    if halted:
+        state = "🛑 موقوف (Kill Switch)"
+    elif auto_on:
+        state = "🟢 شغّال — أتداول عنك"
+    else:
+        state = "🟡 جاهز — ما أتداول تلقائي (تنبيه بس)"
+    bal = "—"
+    open_n = "—"
+    ua = trading.user_client(uid, mode)
+    if ua:
+        try:
+            bal = both(float(ua.account().equity))
+        except Exception:
+            bal = "ما قدرت أجيب الرصيد الحين"
+        try:
+            open_n = str(len(storage.open_trades(uid, mode)))
+        except Exception:
+            open_n = "—"
+    else:
+        bal = f"🔗 حساب {mode_name(mode)} مو مربوط"
+    live_note = ""
+    if mode == "live" and u.get("live_probation"):
+        live_note = f"\n🧪 أول صفقة Live بتكون تجريبية صغيرة (~{sar_amount(u.get('live_test_sar') or modes.LIVE_TEST_SAR)})"
+    lines = [f"📊 حالة {BOT_NAME}",
+             f"الحالة: {state}",
+             f"الوضع: {mode_name(mode)}",
+             f"رصيدك: {bal}",
+             f"صفقات مفتوحة: {open_n}",
+             SEP,
+             modes.mode_header(u),
+             f"🛡️ سقف الخسارة لكل صفقة: {float(u.get('risk_cap_pct') or modes.RISK_CAP_PCT_DEFAULT):g}% من رصيدك"
+             + live_note]
+    rows = [_status_controls_row(u)]
+    if mode != "live" and not halted:
+        rows.append([(BTN_LIVE, "golive")])
+    rows.append([("🧪 رجّعني Paper", "mode:paper")] if mode == "live" else [])
+    rows = [r for r in rows if r]
+    ctx.reply("\n".join(lines), buttons=rows)
+    return None
+
+
+def cmd_kill(ctx):
+    """🛑 Kill Switch: يوقف كل الدخول (تلقائي + يدوي) فوراً."""
+    uid = ctx.user_id
+    name = name_of(uid, ctx)
+    storage.set_setting(uid, "halted", 1)
+    storage.set_setting(uid, "full_auto", 0)
+    storage.set_setting(uid, "auto_trade", 0)
+    for s in ("whales", "scalp"):
+        storage.set_setting(uid, "auto_" + s, 0)
+    proposals.pop(uid, None)
+    for key in [k for k in beast_offers if k[0] == uid]:
+        beast_offers.pop(key, None)
+    print(f"kill: user {uid} HALTED")
+    ctx.reply(f"🛑 تم الإيقاف يا {name} (Kill Switch).\n"
+              "ما بأدخل أي صفقة جديدة — لا تلقائي ولا يدوي — لين تلغي الإيقاف.\n"
+              "الصفقات المفتوحة: وقف الخسارة حقها باقي شغّال وأنا أتابعها.",
+              buttons=[[("▶️ ألغِ الإيقاف", "unkill")], [("📊 الحالة", "status")]])
+    return None
+
+
+def cb_unkill(ctx, arg=None):
+    uid = ctx.user_id
+    storage.set_setting(uid, "halted", 0)
+    confirm(ctx, "▶️ ألغيت الإيقاف. رجعت جاهز.\n"
+                 "ملاحظة: التداول التلقائي يبقى موقف لين تشغّله بنفسك من «🤖 تداول تلقائي كامل».")
+    return cmd_status(ctx)
+
+
+def cmd_go_live(ctx):
+    """🔴 تشغيل Live: يتطلب مفاتيح Live مربوطة، ويبدأ بصفقة تجربة صغيرة."""
+    uid = ctx.user_id
+    name = name_of(uid, ctx)
+    if not storage.has_keys(uid, "live"):
+        ctx.reply(f"🔴 عشان أشغّل Live (فلوس حقيقية) لازم تربط مفاتيح Alpaca Live حقك أول يا {name}.",
+                  buttons=[[("🔗 اربط Live", "link:live")]])
+        return None
+    ctx.reply(f"🔴 تأكيد تشغيل Live (فلوس حقيقية) يا {name}:\n"
+              "• أول صفقة بتكون صغيرة للتجربة 🧪\n"
+              f"• سقف الخسارة {float((storage.get_user(uid) or {}).get('risk_cap_pct') or modes.RISK_CAP_PCT_DEFAULT):g}% لكل صفقة شغّال\n"
+              "• تقدر توقف كل شي بزر «🛑 إيقاف الكل» في أي لحظة\n"
+              "• التحويل ما يبدأ تداول — أنت اللي تشغّل الأوتو أو تدخل يدوي\n"
+              "متأكد؟",
+              buttons=[[("✅ نعم، شغّل Live", "golive:yes")], [("🧪 لا، خلّني Paper", "mode:paper")]])
+    return None
+
+
+def cb_golive(ctx, arg):
+    uid = ctx.user_id
+    name = name_of(uid, ctx)
+    if arg != "yes":
+        return cmd_go_live(ctx)
+    if not storage.has_keys(uid, "live"):
+        ctx.reply("🔴 لازم تربط مفاتيح Live أول.", buttons=[[("🔗 اربط Live", "link:live")]])
+        return None
+    storage.set_setting(uid, "mode", "live")
+    storage.set_setting(uid, "halted", 0)
+    storage.set_setting(uid, "live_probation", 1)   # أول صفقة صغيرة للتجربة
+    print(f"golive: user {uid} switched to LIVE (probation)")
+    confirm(ctx, f"🔴 تم التحويل لـ Live يا {name}.\n"
+                 "🧪 أول صفقة بتكون صغيرة للتجربة، وبعد ما تنجح نرجع لمبلغك العادي.\n"
+                 "التداول التلقائي يبقى موقف لين تشغّله بنفسك. تقدر توقف بأي لحظة بـ «🛑 إيقاف الكل».")
+    return cmd_status(ctx)
 
 
 # ---------- 🌱 وضع المبتدئين ----------
@@ -3945,6 +4085,8 @@ BUTTON_ROUTES = [
     (BTN_BEAST, lambda ctx: cmd_beast(ctx)),
     (BTN_FULL_AUTO, lambda ctx: cmd_full_auto(ctx)), (BTN_TODAY, lambda ctx: cmd_today(ctx)),
     (BTN_WHALES, lambda ctx: cmd_whales(ctx)), (BTN_SCALP, lambda ctx: cmd_scalp(ctx)),
+    (BTN_STATUS, lambda ctx: cmd_status(ctx)), (BTN_KILL, lambda ctx: cmd_kill(ctx)),
+    (BTN_LIVE, lambda ctx: cmd_go_live(ctx)),
     (BTN_DIP, lambda ctx: cmd_dip(ctx)), (BTN_PCT, cmd_pct),
     (BTN_SIGNUP, lambda ctx: cmd_signup(ctx)), (BTN_FUND, lambda ctx: cmd_fund(ctx)),
     (BTN_IBKR, lambda ctx: cmd_ibkr(ctx)), ("🇸🇦/🇺🇸 السوق", lambda ctx: broker_menu(ctx)),
@@ -3960,6 +4102,10 @@ ROUTES = BUTTON_ROUTES + [
     ("سهم نازل", cmd_dip),
     ("الحيتان", cmd_whales), ("الحوت", cmd_whales), ("حيتان", cmd_whales),
     ("مضاربه", cmd_scalp), ("مضاربة", cmd_scalp), ("سكالب", cmd_scalp),
+    ("الحالة", cmd_status), ("حالة", cmd_status), ("status", cmd_status), ("وضعي", cmd_status),
+    ("ايقاف الكل", cmd_kill), ("إيقاف الكل", cmd_kill), ("كيل", cmd_kill), ("kill", cmd_kill),
+    ("طوارئ", cmd_kill), ("وقف كلشي", cmd_kill), ("اوقف كل شي", cmd_kill),
+    ("تشغيل لايف", cmd_go_live), ("شغل لايف", cmd_go_live), ("لايف", cmd_go_live), ("live", cmd_go_live),
     ("التسجيل في Alpaca", cmd_signup), ("شحن", cmd_fund),
     ("ربط حساب", cmd_link), ("تسجيل جديد", cmd_link), ("ربط", cmd_link),
     ("افضل 3", cmd_top3), ("أفضل 3", cmd_top3),
@@ -3991,6 +4137,8 @@ CALLBACKS = {
     "adm": lambda ctx, a: cb_admin(ctx, a), "fund": cb_fund,
     "fa": cb_full_auto, "pgo": cb_prop_go, "pskip": cb_prop_skip, "pno": cb_prop_no,
     "skauto": cb_skill_auto,
+    "status": lambda ctx, a: cmd_status(ctx), "kill": lambda ctx, a: cmd_kill(ctx),
+    "unkill": cb_unkill, "golive": lambda ctx, a: (cb_golive(ctx, a) if a else cmd_go_live(ctx)),
     "today": cb_today, "pick": cb_pick, "nick": lambda ctx, a: cb_nick(ctx, a),
     "pct": lambda ctx, a: cmd_pct(ctx), "ask": cb_ask, "dipmenu": lambda ctx, a: cmd_dip(ctx),
     "beg": lambda ctx, a: cb_beginner(ctx, a), "beast": lambda ctx, a: cb_beast(ctx, a),

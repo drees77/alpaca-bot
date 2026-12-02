@@ -127,6 +127,10 @@ USER_MIGRATIONS = [
     ("auto_scalp", "INTEGER DEFAULT 0"),
     # الخطوة 4: سقف خسارة موحّد لكل صفقة من أي مهارة (% من الرصيد)
     ("risk_cap_pct", "DOUBLE PRECISION DEFAULT 2"),
+    # الخطوة 5: تحكّم التلجرام + فصل Paper/Live
+    ("halted", "INTEGER DEFAULT 0"),              # Kill Switch: يوقف كل الدخول (تلقائي + يدوي)
+    ("live_probation", "INTEGER DEFAULT 1"),      # أول صفقة Live صغيرة للتجربة
+    ("live_test_sar", "DOUBLE PRECISION DEFAULT 40"),  # مبلغ صفقة التجربة الأولى في Live
 ]
 
 # Trade columns added later (why the trade was taken, its pattern) - for the trade plan and trader memory.
@@ -250,7 +254,8 @@ COLUMNS = ("telegram_id", "username", "first_name", "api_key_enc", "secret_enc",
            "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min", "beginner_on",
            "beast_on", "beast_amount_sar", "plan_amount_sar", "plan_risk", "plan_since", "ibkr_token_enc",
            "ibkr_linked_at", "broker", "ibkr_mode", "subscribed", "sub_until", "max_price_usd", "min_price_usd",
-           "trail_pct", "auto_whales", "auto_scalp", "risk_cap_pct")
+           "trail_pct", "auto_whales", "auto_scalp", "risk_cap_pct",
+           "halted", "live_probation", "live_test_sar")
 SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_usd": 1000.0, "max_open": 3,
                      "notify_on": 1, "buy_dip_pct": 3.0, "tp_pct": 5.0, "sl_pct": 5.0, "trade_sar": 100.0,
                      "max_loss_sar": 500.0, "full_auto": 0, "auto_paused_until": 0.0, "blocked_symbols": "",
@@ -258,7 +263,8 @@ SETTINGS_DEFAULTS = {"mode": "paper", "auto_trade": 0, "risk_pct": 1.0, "trade_u
                      "beginner_on": 0, "beast_on": 0, "beast_amount_sar": 500.0,
                      "broker": "alpaca", "ibkr_mode": "paper", "subscribed": 0, "max_price_usd": 300.0,
                      "min_price_usd": 1.0, "trail_pct": 5.0,
-                     "auto_whales": 0, "auto_scalp": 0, "risk_cap_pct": 2.0}
+                     "auto_whales": 0, "auto_scalp": 0, "risk_cap_pct": 2.0,
+                     "halted": 0, "live_probation": 1, "live_test_sar": 40.0}
 
 
 def _row_to_user(row):
@@ -377,7 +383,7 @@ SETTABLE = {"mode", "auto_trade", "risk_pct", "trade_usd", "max_open", "notify_o
             "blocked_symbols", "trade_pct", "day_stop_pct", "week_stop_pct", "t2_pct", "conf_min", "beginner_on",
             "beast_on", "beast_amount_sar", "plan_amount_sar", "plan_risk", "plan_since",
             "broker", "ibkr_mode", "subscribed", "sub_until", "max_price_usd", "min_price_usd", "trail_pct",
-            "auto_whales", "auto_scalp", "risk_cap_pct"}
+            "auto_whales", "auto_scalp", "risk_cap_pct", "halted", "live_probation", "live_test_sar"}
 
 
 def signal_sent_recently(telegram_id, key, within):

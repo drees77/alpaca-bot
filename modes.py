@@ -231,6 +231,19 @@ def scalp_plan(sym, price, amount_sar):
 # ============================================================================
 
 RISK_CAP_PCT_DEFAULT = 2.0   # أقصى خسارة للصفقة = 2% من الرصيد (موحّد لكل المهارات)
+LIVE_TEST_SAR = 40.0         # مبلغ صفقة التجربة الأولى في Live (صغير)
+
+
+def probation_qty(qty, entry, test_sar, sar_rate):
+    """كمية صفقة التجربة الأولى في Live: محدودة بمبلغ صغير. تُصغّر فقط، وما تكبّر."""
+    try:
+        entry = float(entry)
+        test_usd = float(test_sar) / float(sar_rate)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return float(qty or 0)
+    if entry <= 0 or test_usd <= 0:
+        return float(qty or 0)
+    return min(float(qty or 0), math.floor(test_usd / entry * 10000) / 10000)
 
 # None = استخدم نسب المستخدم (sl_pct/tp_pct). رقم = خاص بالمهارة.
 SKILL_STOP_TARGET = {
