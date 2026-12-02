@@ -142,6 +142,7 @@ def keyboard_for(uid):
     mode = u.get("mode") or "paper"
     return [
         [BTN_FULL_AUTO],
+        [BTN_WHALES, BTN_SCALP],
         [BTN_TODAY, BTN_DIP],
         [BTN_AI, BTN_BEST],
         [BTN_SELL, BTN_PORTFOLIO],
@@ -3828,6 +3829,10 @@ def chat_reply(ctx):
             ctx.reply(f"أي سهم تقصد يا {name}؟ قول لي اسمه وأحسب لك كم تشتري 👌")
             return None
         return _beginner_stock(ctx, target) if beginner else _stock_chat(ctx, target, greet)
+    if "whales" in intents:
+        return cmd_whales(ctx)
+    if "scalp" in intents:
+        return cmd_scalp(ctx)
     if "best" in intents:
         return cmd_b_buy(ctx) if beginner else cmd_best(ctx)
     if sym or ("opinion" in intents and mem["symbol"]):
@@ -3925,6 +3930,7 @@ BUTTON_ROUTES = [
     (BTN_NEWS, lambda ctx: cmd_news_menu(ctx)),
     (BTN_BEAST, lambda ctx: cmd_beast(ctx)),
     (BTN_FULL_AUTO, lambda ctx: cmd_full_auto(ctx)), (BTN_TODAY, lambda ctx: cmd_today(ctx)),
+    (BTN_WHALES, lambda ctx: cmd_whales(ctx)), (BTN_SCALP, lambda ctx: cmd_scalp(ctx)),
     (BTN_DIP, lambda ctx: cmd_dip(ctx)), (BTN_PCT, cmd_pct),
     (BTN_SIGNUP, lambda ctx: cmd_signup(ctx)), (BTN_FUND, lambda ctx: cmd_fund(ctx)),
     (BTN_IBKR, lambda ctx: cmd_ibkr(ctx)), ("🇸🇦/🇺🇸 السوق", lambda ctx: broker_menu(ctx)),
@@ -3938,6 +3944,8 @@ ROUTES = BUTTON_ROUTES + [
     ("/ربط", cmd_link), ("/link", cmd_link),
     ("تداول تلقائي كامل", cmd_full_auto), ("أفضل سهم اليوم", cmd_today), ("افضل سهم اليوم", cmd_today),
     ("سهم نازل", cmd_dip),
+    ("الحيتان", cmd_whales), ("الحوت", cmd_whales), ("حيتان", cmd_whales),
+    ("مضاربه", cmd_scalp), ("مضاربة", cmd_scalp), ("سكالب", cmd_scalp),
     ("التسجيل في Alpaca", cmd_signup), ("شحن", cmd_fund),
     ("ربط حساب", cmd_link), ("تسجيل جديد", cmd_link), ("ربط", cmd_link),
     ("افضل 3", cmd_top3), ("أفضل 3", cmd_top3),
@@ -3968,6 +3976,7 @@ CALLBACKS = {
     "notify": cb_notify, "unlink": cb_unlink,
     "adm": lambda ctx, a: cb_admin(ctx, a), "fund": cb_fund,
     "fa": cb_full_auto, "pgo": cb_prop_go, "pskip": cb_prop_skip, "pno": cb_prop_no,
+    "skauto": cb_skill_auto,
     "today": cb_today, "pick": cb_pick, "nick": lambda ctx, a: cb_nick(ctx, a),
     "pct": lambda ctx, a: cmd_pct(ctx), "ask": cb_ask, "dipmenu": lambda ctx, a: cmd_dip(ctx),
     "beg": lambda ctx, a: cb_beginner(ctx, a), "beast": lambda ctx, a: cb_beast(ctx, a),
