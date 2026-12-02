@@ -2316,6 +2316,20 @@ def guarded_open(uid, mode, p, source, notify_fn, market_price=None, reason="", 
     if not ua:
         raise trading.TradeError("حسابك مو مربوط لهذا الوضع")
     equity = _equity(ua)
+    # الخطوة 4: سقف خسارة موحّد لكل صفقة من أي مهارة — يُصغّر الكمية فقط (ما يكبّرها).
+    cap_pct = float(u.get("risk_cap_pct") or modes.RISK_CAP_PCT_DEFAULT)
+    capped = modes.risk_capped_qty(p.get("qty"), p.get("entry"), p.get("stop"), equity, cap_pct)
+    if capped <= 0:
+        notify_fn(uid, f"🛡️ ما دخلت {p['symbol']}: الوقف بعيد وخسارته تتجاوز سقف {cap_pct:g}% من رصيدك "
+                       "حتى بأصغر كمية. قرّب الوقف أو اختر سهم ثاني.")
+        raise trading.TradeError("تجاوز سقف المخاطرة الموحّد")
+    if capped < float(p.get("qty") or 0) - 1e-9:
+        old_qty = float(p["qty"])
+        p = make_plan(p["symbol"], p["entry"], 0, 0, 0, qty=capped, stop=p["stop"],
+                      target1=p["target1"], target2=p["target2"], equity=equity)
+        print(f"riskcap: user {uid} {p['symbol']} qty {old_qty:g}->{capped:g} (cap {cap_pct:g}%)")
+        notify_fn(uid, f"🛡️ صغّرت كمية {p['symbol']} عشان الخسارة لو ضرب الوقف تبقى تحت سقف {cap_pct:g}% من رصيدك "
+                       f"(أقصى خسارة ≈ {both(p['risk_usd'])}).")
     positions = ua.positions()
     ok, checks = discipline.gate(uid, mode, p, equity, positions, ind=ind, verdict_value=verdict_value,
                                  source=source, reason=reason or "خطة")

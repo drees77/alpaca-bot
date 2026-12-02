@@ -213,10 +213,66 @@ def scalp_scan(ua, exclude=()):
 
 def scalp_plan(sym, price, amount_sar):
     """خطة مضاربة: هدف ~1.5% ووقف 0.5% (دخول وخروج سريع)."""
-    target = price * (1 + SCALP_TP_PCT / 100)
-    p = make_plan(sym, price, amount_sar, SCALP_SL_PCT, SCALP_TP_PCT, target1=target, target2=target)
-    p["tp_pct"] = SCALP_TP_PCT
+    sl, tp = skill_sl_tp("scalp")
+    target = price * (1 + tp / 100)
+    p = make_plan(sym, price, amount_sar, sl, tp, target1=target, target2=target)
+    p["tp_pct"] = tp
     return p
+
+
+# ============================================================================
+# الخطوة 4 — توحيد الوقف/الهدف + سقف مخاطرة موحّد لكل المهارات
+#
+# (أ) مصدر واحد لوقف/هدف كل مهارة: كل مهارة تبقى بطبيعتها (المضاربة ضيّقة،
+#     الوحش أوسع، الباقي حسب نسب المستخدم) لكن معرّفة في مكان واحد.
+# (ب) سقف خسارة موحّد لكل صفقة من أي مهارة: لو ضرب الوقف، الخسارة ما تتجاوز
+#     نسبة ثابتة من الرصيد (افتراضي 2%). يُطبّق مركزياً في guarded_open، ويُصغّر
+#     الكمية فقط (ما يكبّرها أبداً) فما يزيد مخاطرة أي مهارة.
+# ============================================================================
+
+RISK_CAP_PCT_DEFAULT = 2.0   # أقصى خسارة للصفقة = 2% من الرصيد (موحّد لكل المهارات)
+
+# None = استخدم نسب المستخدم (sl_pct/tp_pct). رقم = خاص بالمهارة.
+SKILL_STOP_TARGET = {
+    "scalp":      (SCALP_SL_PCT, SCALP_TP_PCT),   # مضاربة سريعة: وقف 0.5% / هدف 1.5%
+    "whales":     (None, None),                    # الحيتان: نسب المستخدم (سوينق)
+    "best_stock": (None, None),
+    "best_ai":    (None, None),
+    "best3":      (None, None),
+    "analysis":   (None, None),
+    "dip":        (None, None),
+    "portfolio":  (None, None),
+    # «gold» = IBKR فقط، غير مبني بعد.
+}
+
+
+def skill_sl_tp(skill, user=None):
+    """وقف/هدف المهارة من المصدر المركزي؛ None فيهما = نسب المستخدم."""
+    sl, tp = SKILL_STOP_TARGET.get(skill, (None, None))
+    if sl is None and user is not None:
+        sl = float(user.get("sl_pct") or 5)
+    if tp is None and user is not None:
+        tp = float(user.get("tp_pct") or 5)
+    return sl, tp
+
+
+def risk_capped_qty(qty, entry, stop, equity_usd, risk_cap_pct):
+    """الكمية بعد سقف الخسارة الموحّد: خسارة الصفقة (لو ضرب الوقف) <= risk_cap_pct% من الرصيد.
+    تُصغّر الكمية فقط، وما تكبّرها أبداً. ترجع 0 لو حتى أصغر كمية تتجاوز السقف."""
+    qty = float(qty or 0)
+    try:
+        entry = float(entry)
+        stop = float(stop)
+        equity_usd = float(equity_usd or 0)
+        risk_cap_pct = float(risk_cap_pct or 0)
+    except (TypeError, ValueError):
+        return qty                                  # وقف/سعر غير معروف -> ما نقدر نحسب، نترك الكمية
+    per_share = entry - stop
+    if stop <= 0 or per_share <= 0 or equity_usd <= 0 or risk_cap_pct <= 0:
+        return qty                                  # ما نقدر نحسب المخاطرة -> نترك الكمية
+    cap_usd = equity_usd * risk_cap_pct / 100.0
+    max_qty = math.floor(cap_usd / per_share * 10000) / 10000
+    return min(qty, max_qty)
 
 
 def scalp_today(trades_today):
