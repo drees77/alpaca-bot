@@ -116,16 +116,23 @@ def _start_container(uid, port):
 
 def _write_caddy_site(uid, token, port, secret):
     """One site file per user. Caddy terminates TLS and reverse-proxies to the local
-    gateway. The trading API requires the per-user secret header; login UI stays open."""
+    gateway.
+
+    IMPORTANT: we only gate the ORDER-PLACEMENT endpoint behind the per-user secret.
+    IBKR's own login page (in the user's browser) calls other /v1/api/* paths without
+    any secret, so gating all of /v1/api/* would 403 the login/2FA flow and break it.
+    Order placement is the only action that moves money, so that's what we protect."""
     host = f"{token}.{DOMAIN}"
     site = f"""# auto-generated for uid {uid} — do not edit by hand
 {host} {{
-    # Block the trading API unless the per-user secret header is present & correct.
-    @api_noauth {{
-        path /v1/api/*
+    # Require the per-user secret ONLY for placing orders (the money-moving action).
+    # Everything else (login, 2FA, auth/status, accounts) is left open so the user's
+    # browser can complete IBKR login normally.
+    @orders_noauth {{
+        path /v1/api/iserver/account/*/orders /v1/api/iserver/account/*/orders/*
         not header X-Gateway-Secret "{secret}"
     }}
-    respond @api_noauth "forbidden" 403
+    respond @orders_noauth "forbidden" 403
 
     reverse_proxy https://127.0.0.1:{port} {{
         transport http {{

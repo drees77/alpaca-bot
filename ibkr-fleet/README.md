@@ -131,8 +131,10 @@ curl -s -X POST http://127.0.0.1:9000/provision -H "X-Manager-Key: $KEY" \
 # -> يرجع {"url":"https://xxxx.gw.<دومين>","secret":"..."}
 ```
 1. افتح الـ `url` في المتصفح → لازم تطلع صفحة دخول IBKR. سجّل دخول حساب **Paper**.
-2. تأكد إن الـ API محمي: `curl -k <url>/v1/api/iserver/auth/status` بدون الهيدر = **403**،
-   ومع `-H "X-Gateway-Secret: <secret>"` = يرجع JSON.
+   (مسارات الدخول مفتوحة عشان المتصفح يكمّل تسجيل الدخول و 2FA بدون عوائق.)
+2. تأكد إن **أوامر التداول** محمية فقط: `curl -k <url>/v1/api/iserver/account/X/orders`
+   بدون الهيدر = **403**، ومع `-H "X-Gateway-Secret: <secret>"` = يمر للبوابة.
+   (بقية المسارات مثل auth/status مفتوحة بقصد — الحماية على التداول فقط.)
 3. لو صفحة الدخول ما اشتغلت خلف البروكسي (IBKR أحياناً يعاند reverse proxy):
    راجع ملاحظات IBKR عن reverse proxy، أو جرّب توجيه نطاق فرعي مباشرة للبورت.
 
