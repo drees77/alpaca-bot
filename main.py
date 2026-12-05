@@ -227,9 +227,9 @@ def draft_plan(uid, sym):
     return make_plan(sym, d["entry"], amount, float(u["sl_pct"]), float(u["tp_pct"]), equity=d.get("equity"), **ov)
 
 
-def new_draft(uid, sym, entry, equity, market):
-    drafts[(uid, sym)] = {"entry": round(entry, 2), "equity": equity, "market": market, "overrides": {},
-                          "amount_sar": None}
+def new_draft(uid, sym, entry, equity, market, overrides=None):
+    drafts[(uid, sym)] = {"entry": round(entry, 2), "equity": equity, "market": market,
+                          "overrides": dict(overrides or {}), "amount_sar": None}
     return draft_plan(uid, sym)
 
 
@@ -1875,9 +1875,10 @@ def pct_amount_sar(uid, equity):
     return equity * float(u["trade_pct"]) / 100 * SAR_RATE if equity else float(u["trade_sar"])
 
 
-def make_proposal(uid, sym, entry, equity, market, why, conf=None, delay=PROPOSAL_DELAY, source="auto"):
+def make_proposal(uid, sym, entry, equity, market, why, conf=None, delay=PROPOSAL_DELAY, source="auto",
+                  overrides=None):
     """Prepare an automatic entry the user can edit or stop; it runs by itself after `delay` seconds."""
-    new_draft(uid, sym, entry, equity, market)
+    new_draft(uid, sym, entry, equity, market, overrides)
     drafts[(uid, sym)]["amount_sar"] = capped_amount_sar(uid, equity)
     proposals[uid] = {"symbol": sym, "due": time.time() + delay, "source": source, "why": why}
     p = draft_plan(uid, sym)
@@ -1987,6 +1988,68 @@ def protection_check(uid, ua, u, equity):
     return True
 
 
+# ===== محرك الاتجاه الجديد: يستبدل بوابة المونتي كارلو الميتة =====
+# الدخول: اختراق أعلى قمة 50 يوم في اتجاه صاعد مؤكد + سوق عام صاعد + استبعاد الأسهم عالية التذبذب.
+# الخروج (وقف متحرك 4×ATR) يُدار في trading.manage_user لصفقات المصدر "auto-trend" فقط.
+def _sma_tail(vals, n):
+    return sum(vals[-n:]) / n if len(vals) >= n else None
+
+
+def _regime_bull(bars_map):
+    """السوق العام صاعد: مؤشر متساوي الوزن للأسهم فوق متوسط 200 يوم."""
+    series = [[float(b.close) for b in bb] for bb in bars_map.values() if len(bb) >= 200]
+    if len(series) < 5:
+        return False
+    m = min(len(s) for s in series)
+    arr = [s[-m:] for s in series]
+    idx = [1.0]
+    for t in range(1, m):
+        rr = sum(s[t] / s[t - 1] - 1 for s in arr) / len(arr)
+        idx.append(idx[-1] * (1 + rr))
+    s200 = _sma_tail(idx, 200)
+    return s200 is not None and idx[-1] > s200
+
+
+def trend_best(uid, ua, exclude=()):
+    """أفضل مرشّح حسب محرك الاتجاه، أو None لو السوق هابط أو ما فيه مرشّح.
+    نفس منطق الباك تست المثبّت (+7.89%)."""
+    bars_map = ua.daily_bars(alp.MARKET, days=400)
+    if not bars_map or not _regime_bull(bars_map):
+        return None
+    inds, vols = {}, []
+    for s, b in bars_map.items():
+        if len(b) < 200:
+            continue
+        ind = alp.indicators(b)
+        if ind:
+            inds[s] = ind
+            vols.append((s, ind["volatility_20d_pct"]))
+    hivol = set(s for s, _ in sorted(vols, key=lambda x: -x[1])[:10])  # فلتر التذبذب: استبعاد أعلى 10
+    best = None
+    for s, ind in inds.items():
+        if s in exclude or s in hivol:
+            continue
+        atr = ind.get("atr14")
+        if not atr:
+            continue
+        closes = [float(x.close) for x in bars_map[s]]
+        s200 = _sma_tail(closes, 200)
+        s50 = ind["sma50"]
+        price = ind["close"]
+        if s200 is None or s50 is None or price <= 0:
+            continue
+        if atr / price > 0.025:                        # فلتر التذبذب لكل سهم
+            continue
+        if not (price > s200 and s50 > s200):          # اتجاه صاعد مؤكد
+            continue
+        if price < max(closes[-50:]) - 1e-9:           # اختراق أعلى قمة 50 يوم
+            continue
+        mom = closes[-1] / closes[-50] - 1
+        if best is None or mom > best["mom"]:
+            best = {"symbol": s, "price": price, "atr": atr, "mom": mom}
+    return best
+
+
 def full_auto_user(uid):
     u = storage.get_user(uid)
     if not u or not u["full_auto"]:
@@ -2007,13 +2070,19 @@ def full_auto_user(uid):
         return
     held = {p.symbol for p in ua.positions()}
     busy = held | {t["symbol"] for t in open_now} | {t["symbol"] for t in storage.pending_entries(uid)}
-    best = mc_best(uid, ua, exclude=busy | _blocked_today(u))
-    if not best or best["mc"]["p_target1"] < float(u["conf_min"]):
+    best = trend_best(uid, ua, exclude=busy | _blocked_today(u))
+    if not best:
         return
     sym = best["symbol"]
-    print(f"fullauto: user {uid} proposing {sym} p={best['mc']['p_target1']}")
-    make_proposal(uid, sym, best["price"], equity, best["price"],
-                  f"{best['reason']} | نسبة النجاح من محاكاة 10,000: {best['mc']['p_target1']}%")
+    price = best["price"]
+    atr = best["atr"]
+    stop = round(price - 3 * atr, 2)              # وقف ابتدائي 3×ATR، يتبع بعدها القمة بـ4×ATR
+    why = f"اختراق أعلى قمة 50 يوم في اتجاه صاعد (زخم {best['mom'] * 100:+.1f}%)، والسوق العام صاعد"
+    print(f"fullauto(trend): user {uid} proposing {sym} mom={best['mom']:.3f} atr={atr}")
+    make_proposal(uid, sym, price, equity, price, why, source="auto-trend",
+                  overrides={"stop": stop,
+                             "target1": round(price + 6 * atr, 2),
+                             "target2": round(price + 8 * atr, 2)})
 
 
 # ----- 🏆 أفضل سهم اليوم -----

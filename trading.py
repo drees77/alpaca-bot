@@ -57,6 +57,47 @@ class TradeError(Exception):
     pass
 
 
+def _atr14(bars, n=14):
+    if not bars or len(bars) < n + 1:
+        return None
+    trs = []
+    for prev, cur in zip(bars[-n - 1:-1], bars[-n:]):
+        h, l, pc = float(cur.high), float(cur.low), float(prev.close)
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return sum(trs) / len(trs) if trs else None
+
+
+def _manage_trend_stop(uid, ua, trade, price, notify):
+    """الخروج الوحيد لمحرك الاتجاه (المصدر auto-trend): وقف متحرك 4×ATR.
+    يرفع الوقف فقط (ما ينزله أبداً)، وينفّذ عند الكسر. ما فيه أهداف ثابتة — نترك الرابح يجري."""
+    cur = float(trade["stop"])
+    try:
+        bars = ua.daily_bars([trade["symbol"]], days=60).get(trade["symbol"])
+    except Exception:
+        bars = None
+    atr = _atr14(bars)
+    if atr:
+        entry = float(trade["entry_price"])
+        cand = round(max(entry - 3 * atr, price - 4 * atr), 2)   # القمة تتبع بـ4×ATR، بحد أدنى وقف الدخول
+        if cand > cur + 0.01:                                    # رفع فقط
+            ok = True
+            if trade["stop_order_id"]:
+                try:
+                    ua.replace_stop(trade["stop_order_id"], stop_price=cand)
+                except Exception as e:
+                    print(f"trail: replace stop failed {trade['symbol']}: {e}")
+                    ok = False
+            if ok:
+                storage.update_trade(trade["id"], stop=cand)
+                cur = cand
+    # الكسور: البوت يراقب الوقف (ما فيه أمر عند الوسيط)
+    if not trade["stop_order_id"] and price <= cur:
+        try:
+            close_trade(uid, trade["id"], "trail-stop", notify)
+        except TradeError:
+            pass
+
+
 def _place_stop(ua, symbol, qty, stop):
     if not is_whole(qty):
         return None  # fractional: Alpaca stop orders need whole shares, the bot watches it
@@ -166,6 +207,7 @@ REASONS = {
     "target2": "🏁 وصل الهدف الثاني",
     "manual": "✋ بيع يدوي منك",
     "eod": "⏰ قفلناها قبل نهاية اليوم",
+    "trail-stop": "🧷 وقف متحرك (حمى الأرباح)",
 }
 
 
@@ -280,6 +322,9 @@ def manage_user(uid, notify, notify_buttons):
         # Trades the bot opened by itself (AUTO, «ادخل لي فيه»، أو مهارة أوتو مثل المضاربة)
         # are also sold by itself. الوقف دايماً يُنفَّذ للحماية مهما كان الوضع.
         auto = user_auto or modes.auto_managed(user, trade["source"])
+        if trade["source"] == "auto-trend":          # محرك الاتجاه: وقف متحرك فقط، بدون أهداف ثابتة
+            _manage_trend_stop(uid, ua, trade, price, notify)
+            continue
         t1 = float(trade["target1"])
         if not trade["t1_hit"] and entry < price < t1 and price >= entry + 0.75 * (t1 - entry) \
                 and not storage.signal_sent_recently(uid, f"near:{trade['id']}", 86400):
